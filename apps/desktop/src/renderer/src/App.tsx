@@ -49,6 +49,7 @@ import {
 } from 'lucide-react';
 
 import { StageGrid } from './components/StageGrid';
+import { cameraUnavailableReason, screenShareUnavailableReason, readMediaCapabilities, cameraCaptureErrorMessage } from './video/mediaCapabilities';
 
 import { useLayoutMode } from './hooks/useLayoutMode';
 import { runAtomicPublishLifecycle, type PublishCommandResponse } from './services/publishLifecycle';
@@ -177,8 +178,12 @@ export const App: React.FC = () => {
   const [cameraErrorMessage, setCameraErrorMessage] = useState<string | null>(null);
   const [cameraLoadingParticipants, setCameraLoadingParticipants] = useState<Set<string>>(() => new Set());
   const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+  const cameraOperationRef = useRef(false);
+  const cameraGenerationRef = useRef(0);
   const [stageViewMode, setStageViewMode] = useState<'grid' | 'focus'>('grid');
   const [focusedStreamId, setFocusedStreamId] = useState<string | null>(null);
+
+  useEffect(() => () => { cameraGenerationRef.current += 1; }, [roomId]);
 
   // Device & layout classification (DESKTOP, MOBILE_PORTRAIT, MOBILE_LANDSCAPE)
   const { layoutMode, isFullscreen } = useLayoutMode();
@@ -953,6 +958,8 @@ export const App: React.FC = () => {
       cameraStream.getTracks().forEach((track) => track.stop());
     }
     setCameraStream(null);
+    setIsCameraActive(false);
+    setIsCameraLoading(false);
     setCameraLoadingParticipants(new Set());
     setRemoteStreams(new Map());
     setRemoteCameraStreams(new Map());
@@ -966,61 +973,78 @@ export const App: React.FC = () => {
   }, [roomId, cameraStream]);
 
   const handleToggleCamera = useCallback(async () => {
-    if (isCameraLoading) return;
-    if (isCameraActive) {
-      try {
-        await cloudflareRealtimeService.setCameraTrack(null);
-      } catch (error) {
-        console.error('[Camera] Failed to unpublish camera:', error);
-      }
-      if (cameraStream) {
-        cameraStream.getTracks().forEach((track) => track.stop());
-      }
-      setCameraStream(null);
-      setIsCameraActive(false);
-      socket.emit('camera-loading', { roomId, loading: false });
-    } else {
-      setIsCameraLoading(true);
-      let cameraPublished = false;
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 1280 }, height: { ideal: 720 } },
-          audio: false,
-        });
-        socket.emit('camera-loading', { roomId, loading: true });
-        stream.getVideoTracks().forEach((track) => {
-          track.addEventListener('ended', () => {
-            void cloudflareRealtimeService.setCameraTrack(null).catch((error) => {
-              console.error('[Camera] Failed to unpublish ended camera track:', error);
-            });
-            setCameraStream((currentStream) => currentStream === stream ? null : currentStream);
-            setIsCameraActive(false);
-            socket.emit('camera-loading', { roomId, loading: false });
-          }, { once: true });
-        });
-        setCameraStream(stream);
-        setIsCameraActive(true);
-        if (stream.getVideoTracks()[0]) {
-          try {
-            await cloudflareRealtimeService.setCameraTrack(stream.getVideoTracks()[0]);
-            cameraPublished = true;
-          } catch (error) {
-            console.error('[Camera] Failed to publish camera:', error);
-            setCameraErrorMessage('A câmera foi ativada neste dispositivo, mas não foi possível enviá-la aos participantes.');
-          }
-        }
-      } catch (err) {
-        console.error('[Camera] Could not access camera:', err);
-        const message = err instanceof Error && err.name === 'NotAllowedError'
-          ? 'Permita o acesso à câmera nas configurações do navegador ou do Windows.'
-          : 'Não foi possível acessar uma câmera. Verifique se ela está conectada e disponível.';
-        setCameraErrorMessage(message);
-      } finally {
-        setIsCameraLoading(false);
-        if (!cameraPublished) socket.emit('camera-loading', { roomId, loading: false });
-      }
+    if (cameraOperationRef.current || !roomId) return;
+    const unavailableReason = cameraUnavailableReason(readMediaCapabilities());
+    if (!isCameraActive && unavailableReason) {
+      setCameraErrorMessage(unavailableReason);
+      return;
     }
-  }, [isCameraActive, isCameraLoading, cameraStream]);
+    cameraOperationRef.current = true;
+    const generation = cameraGenerationRef.current;
+    setIsCameraLoading(true);
+    setCameraErrorMessage(null);
+    try {
+      if (isCameraActive) {
+        cameraStream?.getTracks().forEach((track) => track.stop());
+        setCameraStream(null);
+        setIsCameraActive(false);
+        try {
+          await cloudflareRealtimeService.setCameraTrack(null);
+        } catch (error) {
+          console.error('[Camera] Failed to unpublish camera:', error);
+        }
+        socket.emit('camera-loading', { roomId, loading: false });
+      } else {
+        let cameraPublished = false;
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: { ideal: 'user' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+            audio: false,
+          });
+          if (generation !== cameraGenerationRef.current) {
+            stream.getTracks().forEach((track) => track.stop());
+            return;
+          }
+          socket.emit('camera-loading', { roomId, loading: true });
+          stream.getVideoTracks().forEach((track) => {
+            track.addEventListener('ended', () => {
+              if (generation !== cameraGenerationRef.current) return;
+              void cloudflareRealtimeService.setCameraTrack(null).catch((error) => {
+                console.error('[Camera] Failed to unpublish ended camera track:', error);
+              });
+              setCameraStream((currentStream) => currentStream === stream ? null : currentStream);
+              setIsCameraActive(false);
+              socket.emit('camera-loading', { roomId, loading: false });
+            }, { once: true });
+          });
+          setCameraStream(stream);
+          setIsCameraActive(true);
+          if (stream.getVideoTracks()[0]) {
+            try {
+              await cloudflareRealtimeService.setCameraTrack(stream.getVideoTracks()[0]);
+              cameraPublished = true;
+            } catch (error) {
+              console.error('[Camera] Failed to publish camera:', error);
+              stream.getTracks().forEach((track) => track.stop());
+              if (generation === cameraGenerationRef.current) {
+                setCameraStream(null);
+                setIsCameraActive(false);
+                setCameraErrorMessage('Não foi possível enviar a câmera aos participantes. Verifique a conexão e tente ligar novamente.');
+              }
+            }
+          }
+        } catch (err) {
+          console.error('[Camera] Could not access camera:', err);
+          if (generation === cameraGenerationRef.current) setCameraErrorMessage(cameraCaptureErrorMessage(err));
+        } finally {
+          if (!cameraPublished && generation === cameraGenerationRef.current) socket.emit('camera-loading', { roomId, loading: false });
+        }
+      }
+    } finally {
+      cameraOperationRef.current = false;
+      setIsCameraLoading(false);
+    }
+  }, [isCameraActive, cameraStream, roomId]);
 
   const copyRoomCode = useCallback(() => {
     navigator.clipboard.writeText(roomId);
@@ -1277,6 +1301,12 @@ export const App: React.FC = () => {
   };
 
   const handleOpenSharePicker = () => {
+    if (isStartingStream) return;
+    const unavailableReason = screenShareUnavailableReason(readMediaCapabilities());
+    if (unavailableReason) {
+      setCameraErrorMessage(unavailableReason);
+      return;
+    }
     if (window.electronAPI?.getSources) {
       setIsModalOpen(true);
       return;
@@ -1354,7 +1384,7 @@ export const App: React.FC = () => {
   }, [isStreaming, userName, activeStreamers]);
 
   return (
-    <div className="flex flex-col h-screen bg-[#0A0A0A] text-[#FAFAFA] select-none font-sans overflow-hidden">
+    <div className="flex flex-col h-[100dvh] bg-[#0A0A0A] text-[#FAFAFA] select-none font-sans overflow-hidden">
 
       {/* ── Topbar (Height: 44px, matching reference) ────────────────────── */}
       <header className="h-11 pl-4 pr-0 bg-[#111111] flex items-center justify-between z-30 shrink-0 border-b border-[#1A1A1A] select-none" style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}>
@@ -1405,7 +1435,7 @@ export const App: React.FC = () => {
               </div>
               <span className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#23A55A] ring-2 ring-[#111111]" />
             </div>
-            <span className="text-xs font-medium text-[#FAFAFA] max-w-[120px] truncate">{userName}</span>
+            <span className="hidden sm:inline text-xs font-medium text-[#FAFAFA] max-w-[120px] truncate">{userName}</span>
           </div>
           <WindowControls />
         </div>
@@ -1529,227 +1559,64 @@ export const App: React.FC = () => {
 
             </div>
           </div>
-        ) : layoutMode === 'MOBILE_LANDSCAPE' ? (
-          /* ── 1. Mobile Landscape Layout (Immersive Viewport, No Chrome) ── */
-          <div className="fixed inset-0 w-screen h-screen z-50 bg-black flex items-center justify-center overflow-hidden">
-            {hasAnyRemoteStream && activeStreamEntry ? (
-              <div className="w-full h-full relative">
-                <StreamViewer
-                  key={activeStreamEntry[0]}
-                  remoteStream={activeStreamEntry[1].stream}
-                  peerId={activeStreamEntry[0]}
-                  streamerName={activeStreamEntry[1].displayName}
-                  roomId={roomId}
-                  memberCount={members.length}
-                  viewers={streamViewers.get(activeStreamEntry[0]) || []}
-                  isLoading={isStreamLoading}
-                  onFirstVideoFrame={handleFirstVideoFrame}
-                />
-                {/* Floating Multi-Stream Switcher in Landscape */}
-                {remoteStreams.size > 1 && (
-                  <div className="absolute top-3 left-4 z-40 flex items-center gap-1.5 bg-black/60 backdrop-blur-md px-2.5 py-1 rounded-full border border-white/10">
-                    {Array.from(remoteStreams.entries()).map(([pid, item]) => {
-                      const isSelected = activeStreamEntry?.[0] === pid;
-                      return (
-                        <button
-                          key={pid}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedStreamParticipantId(pid);
-                          }}
-                          className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium transition ${isSelected ? 'bg-[#5B7CFA] text-white' : 'text-[#8A8A8A] hover:text-white'
-                            }`}
-                        >
-                          <span className={`w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-white' : 'bg-[#F87171]'}`} />
-                          {item.displayName}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="flex flex-col items-center justify-center p-6 text-center">
-                <div className="w-12 h-12 rounded-xl bg-[#171717] border border-[#262626] flex items-center justify-center mb-3 shadow-subtle">
-                  <Tv className="w-6 h-6 text-[#8A8A8A]" />
-                </div>
-                <p className="text-sm font-semibold text-[#EDEFF3]">Aguardando transmissão</p>
-                <p className="text-xs text-[#8A8A8A] mt-1 max-w-[280px]">
-                  {hasAnyActiveStreamer ? 'Escolha uma transmissão para assistir.' : 'Aguardando alguém iniciar uma transmissão.'}
-                </p>
-                {hasAnyActiveStreamer && (
-                  <div className="mt-3 flex flex-wrap justify-center gap-2">
-                    {Array.from(activeStreamers.values()).map((streamer) => (
-                      <button key={streamer.participantId} onClick={() => void handleWatchStream(streamer.participantId)} className="px-3 py-1.5 rounded-md bg-[#5B7CFA] text-white text-xs font-medium">
-                        Assistir {streamer.displayName}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <button
-                  onClick={handleLeaveRoom}
-                  className="mt-4 px-3.5 py-1.5 rounded-md bg-[#F87171]/15 hover:bg-[#F87171]/25 text-[#EF4444] text-xs font-medium flex items-center gap-1.5 transition"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  Sair da Sala
-                </button>
-              </div>
-            )}
-          </div>
-        ) : layoutMode === 'MOBILE_PORTRAIT' ? (
-          /* ── 2. Mobile Portrait Layout (Viewer-First Stack) ── */
-          <div className="h-full flex flex-col overflow-hidden bg-[#050505]">
-            {/* 16:9 Dedicated Video Area */}
-            <div className="w-full aspect-video bg-[#050505] border-b border-[#1D2129] relative shrink-0 overflow-hidden flex items-center justify-center">
-              {hasAnyRemoteStream && activeStreamEntry ? (
-                <StreamViewer
-                  key={activeStreamEntry[0]}
-                  remoteStream={activeStreamEntry[1].stream}
-                  peerId={activeStreamEntry[0]}
-                  streamerName={activeStreamEntry[1].displayName}
-                  roomId={roomId}
-                  memberCount={members.length}
-                  viewers={streamViewers.get(activeStreamEntry[0]) || []}
-                  isLoading={isStreamLoading}
-                  onFirstVideoFrame={handleFirstVideoFrame}
-                />
-              ) : (
-                <div className="flex flex-col items-center justify-center p-4 text-center">
-                  <div className="w-10 h-10 rounded-xl bg-[#171717] border border-[#262626] flex items-center justify-center mb-2 shadow-subtle">
-                    <Tv className="w-5 h-5 text-[#8A8A8A]" />
-                  </div>
-                  <p className="text-xs font-semibold text-[#EDEFF3]">Aguardando transmissão</p>
-                  <p className="text-[11px] text-[#8A8A8A] mt-0.5 max-w-[240px]">
-                    {hasAnyActiveStreamer ? 'Toque em um participante ao vivo abaixo para assistir.' : 'Aguardando alguém iniciar uma transmissão.'}
-                  </p>
-                </div>
-              )}
-            </div>
-
-            {/* Multi-Streamer Switcher Bar (when 2 or more people are streaming) */}
-            {remoteStreams.size > 1 && (
-              <div className="px-3 py-2 bg-[#111111] border-b border-[#1D2129] flex items-center gap-2 overflow-x-auto no-scrollbar shrink-0">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-[#8A8A8A] shrink-0">Ao vivo:</span>
-                {Array.from(remoteStreams.entries()).map(([pid, item]) => {
-                  const isSelected = activeStreamEntry?.[0] === pid;
-                  return (
-                    <button
-                      key={pid}
-                      onClick={() => setSelectedStreamParticipantId(pid)}
-                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium shrink-0 transition ${isSelected
-                          ? 'bg-[#5B7CFA] text-white shadow-cta'
-                          : 'bg-[#171717] border border-[#262626] text-[#8A8A8A] hover:text-[#FAFAFA]'
-                        }`}
-                    >
-                      <span className={`w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-white' : 'bg-[#F87171]'}`} />
-                      {item.displayName}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Mobile Scrollable Details */}
-            <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
-              {/* Participants Section */}
-              <div className="space-y-1.5">
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-[#8A8A8A] px-1">
-                  Participantes — {Math.max(1, members.length)}
-                </p>
-                <div className="rounded-lg bg-[#171717] border border-[#262626] divide-y divide-[#1A1A1A] overflow-hidden">
-                  {/* Self */}
-                  <div className="flex items-center gap-2.5 px-3 py-2.5">
-                    <div className="relative shrink-0">
-                      <div className="w-7 h-7 rounded-full bg-[#1F1F1F] border border-[#262626] flex items-center justify-center text-[10px] font-bold text-[#FAFAFA] uppercase">
-                        {isCameraLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : userName ? userName.charAt(0) : 'U'}
-                      </div>
-                      <span className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#34D399] border border-[#16191F]" />
+        ) : layoutMode !== 'DESKTOP' ? (
+          <div className="h-full min-h-0 flex flex-col overflow-hidden">
+            {isHost && (
+              <details className="shrink-0 border-b border-[#262626] bg-[#111111] text-xs text-white">
+                <summary className="min-h-11 flex items-center px-3 cursor-pointer">Gerenciar participantes ({members.length})</summary>
+                <div className="max-h-40 overflow-y-auto px-3 pb-2">
+                  {members.filter((member) => myParticipantId && member.participantId
+                    ? member.participantId !== myParticipantId
+                    : member.socketId !== socket.id).map((member) => (
+                    <div key={member.participantId || member.socketId} className="flex items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate">{member.identity}</span>
+                      <button
+                        aria-label={`Tornar ${member.identity} host`}
+                        onClick={() => handleOpenTransferModal(member.participantId, member.socketId, member.identity)}
+                        className="min-h-11 min-w-11 flex items-center justify-center text-[#FBBF24]"
+                      ><Crown className="w-4 h-4" /></button>
+                      <button
+                        aria-label={`Expulsar ${member.identity} da sala`}
+                        onClick={() => handleOpenKickModal(member.participantId, member.socketId, member.identity)}
+                        className="min-h-11 min-w-11 flex items-center justify-center text-[#EF4444]"
+                      ><UserX className="w-4 h-4" /></button>
                     </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-medium text-[#FAFAFA] truncate">
-                        {userName} <span className="text-[#8A8A8A] font-normal">(você)</span>
-                      </p>
-                      <span className="text-[10px] text-[#8A8A8A]">Espectador</span>
-                    </div>
-                  </div>
-
-                  {/* Remote Members */}
-                  {members
-                    .filter((m) => (myParticipantId && m.participantId ? m.participantId !== myParticipantId : m.socketId !== socket.id))
-                    .map((member) => {
-                      const streamerItem = member.participantId ? activeStreamers.get(member.participantId) : null;
-                      const isStreamingRemote = !!streamerItem;
-                      const isCurrentlyWatching = !!(member.participantId && activeStreamEntry?.[0] === member.participantId);
-
-                      return (
-                        <div
-                          key={member.participantId || member.socketId}
-                          onClick={() => {
-                            if (member.participantId && activeStreamers.has(member.participantId)) {
-                              void handleWatchStream(member.participantId);
-                            }
-                          }}
-                          className={`flex items-center gap-2.5 px-3 py-2.5 transition ${streamerItem ? 'cursor-pointer hover:bg-[#1F1F1F]' : ''
-                            }`}
-                        >
-                          <div className="relative shrink-0">
-                            <div className="w-7 h-7 rounded-full bg-[#1F1F1F] border border-[#262626] flex items-center justify-center text-[10px] font-medium text-[#8A8A8A] uppercase">
-                              {member.participantId && cameraLoadingParticipants.has(member.participantId)
-                                ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                : member.identity ? member.identity.charAt(0) : 'C'}
-                            </div>
-                            <span className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#34D399] border border-[#16191F]" />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-medium text-[#8A8A8A] truncate">{member.identity}</p>
-                            <div className="flex items-center gap-1.5">
-                              {member.isHost && (
-                                <span className="text-[10px] text-[#FBBF24] flex items-center gap-0.5 font-medium">
-                                  <Crown className="w-2.5 h-2.5" /> Host
-                                </span>
-                              )}
-                              {isStreamingRemote ? (
-                                <span className={`text-[10px] flex items-center gap-0.5 font-medium ${isCurrentlyWatching ? 'text-[#34D399]' : 'text-[#EF4444]'}`}>
-                                  <Radio className="w-2.5 h-2.5" /> {isCurrentlyWatching ? 'Assistindo agora' : 'Ao vivo (toque para ver)'}
-                                </span>
-                              ) : (
-                                <span className="text-[10px] text-[#8A8A8A]">Espectador</span>
-                              )}
-                            </div>
-                          </div>
-                          {isHost && (
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleOpenTransferModal(member.participantId, member.socketId, member.identity);
-                                }}
-                                title="Tornar Host"
-                                className="p-1.5 rounded bg-[#FBBF24]/10 hover:bg-[#FBBF24]/20 text-[#FBBF24] transition"
-                              >
-                                <Crown className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleOpenKickModal(member.participantId, member.socketId, member.identity);
-                                }}
-                                title="Expulsar da sala"
-                                className="p-1.5 rounded bg-[#F87171]/10 hover:bg-[#F87171]/20 text-[#EF4444] transition"
-                              >
-                                <UserX className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                  ))}
                 </div>
-              </div>
-            </div>
+              </details>
+            )}
+              <StageGrid
+                mobile
+                isScreenShareLoading={isStartingStream}
+                members={members}
+                currentUser={{
+                  name: userName,
+                  isHost: isHost,
+                  participantId: myParticipantId,
+                }}
+                cameraStream={cameraStream}
+                isCameraActive={isCameraActive}
+                isCameraLoading={isCameraLoading}
+                cameraLoadingParticipants={cameraLoadingParticipants}
+                localStream={localStream}
+                isStreaming={isStreaming}
+                remoteStreams={remoteStreams}
+                remoteCameraStreams={remoteCameraStreams}
+                activeStreamers={activeStreamers}
+                streamViewers={streamViewers}
+                viewMode={stageViewMode}
+                focusedStreamId={focusedStreamId}
+                qualityPreset={qualityPreset}
+                onWatchStream={(pid) => void handleWatchStream(pid)}
+                onToggleCamera={handleToggleCamera}
+                onToggleScreenShare={isStreaming ? handleStopStream : handleOpenSharePicker}
+                onChangeQuality={handleQualityChange}
+                onLeaveRoom={handleLeaveRoom}
+                onToggleViewMode={setStageViewMode}
+                onSelectFocus={setFocusedStreamId}
+              />
           </div>
         ) : (
-          /* ── 3. Desktop Layout (>= 768px): Sidebar + Stage ───────────── */
           <div className="h-full flex overflow-hidden">
             {/* ── Left Sidebar (Width: 230px, Fundo #2B2D31) ─────────────── */}
             <aside className="w-56 shrink-0 bg-[#111111] flex flex-col justify-between overflow-hidden select-none border-r border-[#1A1A1A]">
@@ -1881,6 +1748,7 @@ export const App: React.FC = () => {
               )}
 
               <StageGrid
+                isScreenShareLoading={isStartingStream}
                 members={members}
                 currentUser={{
                   name: userName,

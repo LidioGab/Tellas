@@ -18,6 +18,4 @@
     "package:desktop": "npm run package --workspace=apps/desktop",
     "package:installer": "npm run package:installer --workspace=apps/desktop"
   }
-
-
 }

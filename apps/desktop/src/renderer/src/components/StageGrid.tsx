@@ -15,6 +15,7 @@ import {
   Play
 } from 'lucide-react';
 import type { DesktopSource, StreamViewerInfo } from '@stream-app/shared';
+import { cameraUnavailableReason, screenShareUnavailableReason, readMediaCapabilities } from '../video/mediaCapabilities';
 
 export interface ParticipantItem {
   participantId?: string;
@@ -33,6 +34,8 @@ export interface StreamItem {
 }
 
 interface StageGridProps {
+  mobile?: boolean;
+  isScreenShareLoading?: boolean;
   members: ParticipantItem[];
   currentUser: {
     name: string;
@@ -140,7 +143,7 @@ const AvatarGraphic: React.FC<{ themeType: string; name: string }> = ({ themeTyp
   );
 };
 
-const CameraVideo: React.FC<{ stream: MediaStream; muted: boolean; mirrored: boolean }> = ({ stream, muted, mirrored }) => {
+const CameraVideo: React.FC<{ stream: MediaStream; muted: boolean; expanded?: boolean }> = ({ stream, muted, expanded = false }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
@@ -159,7 +162,7 @@ const CameraVideo: React.FC<{ stream: MediaStream; muted: boolean; mirrored: boo
       autoPlay
       muted={muted}
       playsInline
-      className={`absolute inset-0 h-full w-full object-cover ${mirrored ? '-scale-x-100' : ''}`}
+      className={`absolute inset-0 h-full w-full ${expanded ? 'object-contain' : 'object-cover'}`}
     />
   );
 };
@@ -201,7 +204,7 @@ const VideoTile: React.FC<{
     }, [stream]);
 
     return (
-      <div className={`relative w-full rounded-2xl overflow-hidden bg-[#171717] border border-[#262626]/40 shadow-xl group flex flex-col justify-between ${fill ? 'h-full min-h-[300px]' : 'aspect-video'}`}>
+      <div className={`relative w-full rounded-2xl overflow-hidden bg-[#171717] border border-[#262626]/40 shadow-xl group flex flex-col justify-between ${fill ? 'h-full min-h-[180px] sm:min-h-[300px]' : 'aspect-video'}`}>
         {/* Video element */}
         {stream ? (
           <video
@@ -250,7 +253,8 @@ const VideoTile: React.FC<{
                         onExpand();
                       }}
                       title="Ampliar no palco"
-                      className="p-1.5 rounded-md bg-black/45 hover:bg-black/65 text-white transition"
+                      aria-label={`Ampliar transmissão de ${title}`}
+                      className="min-h-11 min-w-11 flex items-center justify-center p-1.5 rounded-md bg-black/45 hover:bg-black/65 text-white transition"
                     >
                       <Maximize2 className="w-3.5 h-3.5" />
                     </button>
@@ -260,7 +264,7 @@ const VideoTile: React.FC<{
                       e.stopPropagation();
                       onWatch();
                     }}
-                    className="flex items-center gap-1 px-3 py-1 rounded-md bg-[#FFFFFF] hover:bg-[#00000073]  hover:text-white text-black text-xs font-semibold shadow-sm transition active:scale-95"
+                    className="min-h-11 flex items-center gap-1 px-3 py-1 rounded-md bg-[#FFFFFF] hover:bg-[#00000073] hover:text-white text-black text-xs font-semibold shadow-sm transition active:scale-95"
                   >
                     <Play className="w-3 h-3 fill-black" />
                     Assistir
@@ -275,6 +279,8 @@ const VideoTile: React.FC<{
   };
 
 export const StageGrid: React.FC<StageGridProps> = ({
+  mobile = false,
+  isScreenShareLoading = false,
   members,
   currentUser,
   cameraStream,
@@ -300,10 +306,70 @@ export const StageGrid: React.FC<StageGridProps> = ({
 }) => {
   const [qualityMenuOpen, setQualityMenuOpen] = React.useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const [focusedCameraId, setFocusedCameraId] = useState<string | null>(null);
+  const cameraExpandButtonRefs = useRef(new Map<string, HTMLButtonElement>());
+  const lastFocusedCameraIdRef = useRef<string | null>(null);
   const controlsIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const capabilities = readMediaCapabilities();
+  const cameraUnavailable = cameraUnavailableReason(capabilities);
+  const screenShareUnavailable = screenShareUnavailableReason(capabilities);
+  const showScreenShare = !screenShareUnavailable || isStreaming;
+  const toolbarVisible = mobile || controlsVisible || qualityMenuOpen;
 
   useEffect(() => {
-    const hideControls = () => setControlsVisible(false);
+    if (!qualityMenuOpen) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setQualityMenuOpen(false);
+    };
+    window.addEventListener('keydown', dismiss);
+    return () => window.removeEventListener('keydown', dismiss);
+  }, [qualityMenuOpen]);
+
+  const participantCameras = members.map((member, index) => {
+    const isSelf = Boolean(member.isSelf
+      || member.participantId === currentUser.participantId
+      || member.identity === currentUser.name);
+    return {
+      id: member.participantId || member.socketId || `${member.identity}-${index}`,
+      member,
+      isSelf,
+      stream: isSelf
+        ? (isCameraActive ? cameraStream : null)
+        : (member.participantId ? remoteCameraStreams.get(member.participantId) : null),
+      loading: isSelf ? isCameraLoading : Boolean(member.participantId && cameraLoadingParticipants.has(member.participantId)),
+    };
+  });
+  const focusedCamera = participantCameras.find((camera) => camera.id === focusedCameraId && camera.stream && !camera.loading);
+
+  const closeCameraFocus = () => {
+    setFocusedCameraId(null);
+  };
+
+  useEffect(() => {
+    if (focusedCameraId) lastFocusedCameraIdRef.current = focusedCameraId;
+    else if (lastFocusedCameraIdRef.current) {
+      cameraExpandButtonRefs.current.get(lastFocusedCameraIdRef.current)?.focus();
+      lastFocusedCameraIdRef.current = null;
+    }
+  }, [focusedCameraId]);
+
+  useEffect(() => {
+    if (focusedCameraId && !focusedCamera) setFocusedCameraId(null);
+  }, [focusedCameraId, focusedCamera]);
+
+  useEffect(() => {
+    if (!focusedCameraId) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') closeCameraFocus();
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [focusedCameraId]);
+
+  useEffect(() => {
+    const hideControls = () => {
+      if (window.matchMedia('(hover: hover) and (pointer: fine)').matches) setControlsVisible(false);
+    };
     const revealControls = () => {
       setControlsVisible(true);
       if (controlsIdleTimerRef.current) clearTimeout(controlsIdleTimerRef.current);
@@ -316,9 +382,11 @@ export const StageGrid: React.FC<StageGridProps> = ({
 
     controlsIdleTimerRef.current = setTimeout(hideControls, 4_000);
     window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerdown', revealControls);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
       window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerdown', revealControls);
       window.removeEventListener('keydown', handleKeyDown);
       if (controlsIdleTimerRef.current) clearTimeout(controlsIdleTimerRef.current);
     };
@@ -372,20 +440,36 @@ export const StageGrid: React.FC<StageGridProps> = ({
     : allStreamersList[0];
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-[#0A0A0A] relative overflow-hidden select-none">
+    <div className="flex-1 min-h-0 min-w-0 flex flex-col h-full bg-[#0A0A0A] relative overflow-hidden select-none">
       {/* ── Main Stage Area: Grid or Focus Mode ──────────────────────── */}
-      <div className="flex-1 overflow-y-auto p-4 sm:p-5 pb-24">
-        {viewMode === 'focus' && focusedStream ? (
+      <div className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-2 sm:p-5 ${mobile ? '' : 'pb-28'}`}>
+        {focusedCamera?.stream ? (
+          <div className="relative h-full min-h-[180px] sm:min-h-[300px] overflow-hidden rounded-2xl bg-black border border-[#262626]/40">
+            <CameraVideo stream={focusedCamera.stream} muted expanded />
+            <button
+              autoFocus
+              onClick={closeCameraFocus}
+              title="Recolher câmera (Esc)"
+              aria-label="Recolher câmera"
+              className="absolute right-3 top-3 z-20 min-h-11 min-w-11 flex items-center justify-center p-2 rounded-lg bg-black/55 hover:bg-black/75 text-white transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-white"
+            >
+              <Minimize2 className="w-4 h-4" />
+            </button>
+            <div className="absolute inset-x-0 bottom-0 p-3 bg-gradient-to-t from-black/75 to-transparent text-white text-sm font-medium">
+              {focusedCamera.member.identity}{focusedCamera.isSelf ? ' (você)' : ''}
+            </div>
+          </div>
+        ) : viewMode === 'focus' && focusedStream ? (
           /* Focus Mode: Prominent large stream with row of peers */
           <div className="relative h-full flex flex-col gap-4">
             <button
               onClick={() => onToggleViewMode('grid')}
               title="Recolher transmissão"
-              className="absolute right-3 top-3 z-20 p-2 rounded-lg bg-black/55 hover:bg-black/75 text-white transition"
+              className="absolute right-3 top-3 z-20 min-h-11 min-w-11 flex items-center justify-center p-2 rounded-lg bg-black/55 hover:bg-black/75 text-white transition"
             >
               <Minimize2 className="w-4 h-4" />
             </button>
-            <div className="flex-1 min-h-[300px]">
+            <div className="flex-1 min-h-[180px] sm:min-h-[300px]">
               <VideoTile
                 stream={focusedStream.stream}
                 title={`${focusedStream.displayName} - Transmissão de Tela`}
@@ -400,7 +484,7 @@ export const StageGrid: React.FC<StageGridProps> = ({
           </div>
         ) : (
           /* Grid Mode: Modern Responsive Grid matching the reference image */
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-3 gap-3.5 sm:gap-4 auto-rows-fr">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 sm:gap-4 auto-rows-fr [&>*:only-child]:col-span-full">
             {allStreamersList.length === 0 && members.length === 0 && (
               <div className="col-span-full min-h-[280px] flex flex-col items-center justify-center gap-3 text-center">
                 <Users className="w-10 h-10 text-[#6D6F78]" />
@@ -428,34 +512,42 @@ export const StageGrid: React.FC<StageGridProps> = ({
             ))}
 
             {/* Participant Cards (Avatar Tiles) */}
-            {members.map((member, idx) => {
+            {participantCameras.map(({ id, member, isSelf, stream: activeCameraStream, loading: participantCameraLoading }, idx) => {
               const theme = getThemeForParticipant(member.identity, idx);
-              const isSelf = member.isSelf
-                || member.participantId === currentUser.participantId
-                || member.identity === currentUser.name;
-              const remoteCameraStream = member.participantId ? remoteCameraStreams.get(member.participantId) : null;
-              const activeCameraStream = isSelf && isCameraActive && cameraStream ? cameraStream : remoteCameraStream;
-              const participantCameraLoading = isSelf
-                ? isCameraLoading
-                : Boolean(member.participantId && cameraLoadingParticipants.has(member.participantId));
 
               return (
                 <div
-                  key={member.participantId || member.socketId || `${member.identity}-${idx}`}
+                  key={id}
                   style={{ backgroundColor: theme.bg }}
-                  className="relative aspect-video w-full rounded-2xl overflow-hidden shadow-lg flex flex-col items-center justify-center p-4 border border-black/10 transition-transform duration-150 hover:scale-[1.01]"
+                  className="relative aspect-video min-w-0 w-full rounded-2xl overflow-hidden shadow-lg flex flex-col items-center justify-center p-4 border border-black/10 transition-transform duration-150 hover:scale-[1.01]"
                 >
                   {!participantCameraLoading && activeCameraStream ? (
                     <CameraVideo
                       stream={activeCameraStream}
-                      muted={isSelf}
-                      mirrored={isSelf}
+                      muted
                     />
                   ) : !participantCameraLoading ? (
                     <div className="relative z-10 transform scale-105 sm:scale-110">
                       <AvatarGraphic themeType={theme.type} name={member.identity} />
                     </div>
                   ) : null}
+
+                  {!participantCameraLoading && activeCameraStream && (
+                    <button
+                      ref={(button) => {
+                        if (button) cameraExpandButtonRefs.current.set(id, button);
+                        else cameraExpandButtonRefs.current.delete(id);
+                      }}
+                      onClick={() => {
+                        setFocusedCameraId(id);
+                      }}
+                      title={`Ampliar câmera de ${member.identity}`}
+                      aria-label={`Ampliar câmera de ${member.identity}`}
+                      className="absolute right-3 top-3 z-20 min-h-11 min-w-11 flex items-center justify-center p-2 rounded-lg bg-black/55 hover:bg-black/75 text-white transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-white"
+                    >
+                      <Maximize2 className="w-4 h-4" />
+                    </button>
+                  )}
 
                   {participantCameraLoading && (
                     <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-black/50 text-white">
@@ -465,8 +557,8 @@ export const StageGrid: React.FC<StageGridProps> = ({
                   )}
 
                   {/* Name badge at bottom left */}
-                  <div className="absolute inset-x-0 bottom-0 z-20 p-3 bg-gradient-to-t from-black/75 to-transparent">
-                    <span className="px-2.5 py-1 rounded-md bg-black/45 backdrop-blur-sm text-white text-xs font-medium tracking-wide shadow-sm">
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 p-2 sm:p-3 bg-gradient-to-t from-black/75 to-transparent">
+                    <span className="inline-block max-w-full truncate px-2.5 py-1 rounded-md bg-black/45 backdrop-blur-sm text-white text-xs font-medium tracking-wide shadow-sm">
                       {member.identity}
                       {isSelf && <span className="opacity-80 ml-1">(você)</span>}
                     </span>
@@ -479,49 +571,71 @@ export const StageGrid: React.FC<StageGridProps> = ({
       </div>
 
       {/* ── Floating Bottom Control Bar ───────────────────────────────── */}
-      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 flex items-center justify-center pointer-events-none z-30 max-w-[calc(100vw-2rem)]">
+      {cameraUnavailable && !isCameraActive && (
+        <p id="camera-unavailable" role="status" className={`text-center text-xs leading-relaxed text-[#D4D4D4] px-4 py-2 bg-[#111111] ${mobile ? 'shrink-0' : 'absolute top-2 left-2 right-2 z-20 rounded-lg'}`}>
+          {cameraUnavailable}
+        </p>
+      )}
+      <div className={mobile
+        ? 'shrink-0 w-full px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] z-30 bg-[#0A0A0A]'
+        : 'absolute bottom-4 inset-x-2 flex items-center justify-center pointer-events-none z-30'}>
         <div
-          className={`pointer-events-auto flex w-fit max-w-full items-center gap-2 sm:gap-3 bg-[#111111]/95 backdrop-blur-md border border-[#262626] shadow-2xl rounded-2xl px-3 sm:px-4 py-2 transition-transform duration-500 ease-in-out ${controlsVisible ? '' : 'pointer-events-none'}`}
-          style={{ transform: controlsVisible ? 'translateY(0)' : 'translateY(calc(100% + 1rem))' }}
+          role="group"
+          aria-label="Controles da chamada"
+          className={`pointer-events-auto ${mobile ? 'grid grid-flow-col auto-cols-fr w-full' : 'flex flex-wrap justify-center w-fit max-w-full'} items-center gap-2 bg-[#111111]/95 backdrop-blur-md border border-[#262626] shadow-2xl rounded-2xl p-2 transition-transform duration-300 ${toolbarVisible ? '' : 'pointer-events-none'}`}
+          style={{ transform: toolbarVisible ? 'translateY(0)' : 'translateY(calc(100% + 1rem))' }}
         >
           {/* Camera Button */}
           <button
             onClick={onToggleCamera}
-            disabled={isCameraLoading}
+            type="button"
+            disabled={isCameraLoading || Boolean(cameraUnavailable && !isCameraActive)}
+            aria-pressed={isCameraActive}
+            aria-busy={isCameraLoading}
+            aria-describedby={cameraUnavailable && !isCameraActive ? 'camera-unavailable' : undefined}
+            aria-label={isCameraActive ? 'Desligar câmera' : 'Ligar câmera'}
             title={isCameraLoading ? 'Iniciando câmera...' : isCameraActive ? 'Desligar câmera' : 'Ligar câmera'}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition disabled:cursor-wait disabled:opacity-60 ${isCameraActive
+            className={`flex ${mobile ? 'flex-col' : ''} items-center gap-1.5 min-h-12 min-w-0 justify-center px-2 py-2 rounded-xl text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-white ${isCameraActive
               ? 'bg-[#1F1F1F] text-white hover:bg-[#2A2A2A]'
               : 'text-[#DBDEE1] hover:bg-[#1F1F1F] hover:text-white'
               }`}
           >
             {isCameraLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : isCameraActive ? <VideoOff className="w-4 h-4 text-[#EF4444]" /> : <Video className="w-4 h-4" />}
-            <span className="hidden sm:inline">{isCameraLoading ? 'Iniciando...' : isCameraActive ? 'Desligar Câmera' : 'Ligar Câmera'}</span>
+            <span className={mobile ? 'text-[10px]' : 'hidden lg:inline'}>{isCameraLoading ? 'Aguarde...' : isCameraActive ? 'Desligar câmera' : 'Ligar câmera'}</span>
           </button>
 
           {/* Screen Share Button */}
-          <button
+          {showScreenShare && <button
+            type="button"
+            disabled={isScreenShareLoading}
+            aria-busy={isScreenShareLoading}
+            aria-pressed={isStreaming}
+            aria-label={isStreaming ? 'Parar transmissão' : 'Compartilhar tela'}
             onClick={onToggleScreenShare}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition ${isStreaming
+            className={`flex ${mobile ? 'flex-col' : ''} items-center gap-1.5 min-h-12 min-w-0 justify-center px-2 py-2 rounded-xl text-xs font-semibold transition disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-white ${isStreaming
               ? 'bg-[#EF4444]/20 text-[#EF4444] border border-[#ED4245]/30'
               : 'text-[#DBDEE1] hover:bg-[#1F1F1F] hover:text-white'
               }`}
           >
-            <MonitorUp className="w-4 h-4" />
-            <span className="hidden sm:inline">{isStreaming ? 'Parar Transmissão' : 'Compartilhar Tela'}</span>
-          </button>
+            {isScreenShareLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <MonitorUp className="w-4 h-4" />}
+            <span className={mobile ? 'text-[10px]' : 'hidden lg:inline'}>{isScreenShareLoading ? 'Aguarde...' : isStreaming ? 'Parar tela' : 'Compartilhar tela'}</span>
+          </button>}
 
           {/* Quality Picker Button */}
-          <div className="relative">
+          {showScreenShare && <div className="relative min-w-0">
             <button
+              type="button"
+              aria-label="Mudar qualidade"
+              aria-expanded={qualityMenuOpen}
               onClick={() => setQualityMenuOpen(!qualityMenuOpen)}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-[#DBDEE1] hover:bg-[#1F1F1F] hover:text-white transition"
+              className={`flex ${mobile ? 'flex-col w-full' : ''} items-center gap-1.5 min-h-12 min-w-0 justify-center px-2 py-2 rounded-xl text-xs font-semibold text-[#DBDEE1] hover:bg-[#1F1F1F] hover:text-white transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-white`}
             >
               <Settings className="w-4 h-4" />
-              <span className="hidden sm:inline">Mudar Qualidade</span>
+              <span className={mobile ? 'text-[10px]' : 'hidden lg:inline'}>Qualidade</span>
             </button>
 
             {qualityMenuOpen && (
-              <div className="absolute bottom-full mb-2 left-1/2 -translate-x-1/2 w-40 bg-[#171717] border border-[#262626] rounded-xl shadow-2xl p-1.5 space-y-1">
+              <div className="absolute bottom-full mb-2 right-0 w-40 max-w-[calc(100vw-2rem)] bg-[#171717] border border-[#262626] rounded-xl shadow-2xl p-1.5 space-y-1">
                 {['720p30', '720p60', '1080p30', '1080p60'].map((preset) => (
                   <button
                     key={preset}
@@ -529,7 +643,7 @@ export const StageGrid: React.FC<StageGridProps> = ({
                       onChangeQuality(preset);
                       setQualityMenuOpen(false);
                     }}
-                    className={`w-full text-left px-3 py-1.5 rounded-lg text-xs font-semibold transition ${qualityPreset === preset ? 'bg-[#FFFFFF] text-[#0A0A0A]' : 'text-[#D4D4D4] hover:bg-[#1F1F1F] hover:text-[#FAFAFA]'
+                    className={`min-h-11 w-full text-left px-3 py-1.5 rounded-lg text-xs font-semibold transition ${qualityPreset === preset ? 'bg-[#FFFFFF] text-[#0A0A0A]' : 'text-[#D4D4D4] hover:bg-[#1F1F1F] hover:text-[#FAFAFA]'
                       }`}
                   >
                     {preset}
@@ -537,12 +651,13 @@ export const StageGrid: React.FC<StageGridProps> = ({
                 ))}
               </div>
             )}
-          </div>
+          </div>}
 
           {/* Leave Room Button */}
           <button
+            type="button"
             onClick={onLeaveRoom}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#EF4444] hover:bg-[#DC2626] text-white text-xs font-semibold shadow-md transition active:scale-95"
+            className="flex items-center justify-center gap-1.5 min-h-12 min-w-0 px-2 py-2 rounded-xl bg-[#EF4444] hover:bg-[#DC2626] text-white text-xs font-semibold shadow-md transition active:scale-95 focus-visible:outline focus-visible:outline-2 focus-visible:outline-white"
           >
             <span>Sair da Sala</span>
           </button>

@@ -13,7 +13,8 @@
     "test:updater": "tsx tests/auto-updater-mvp.ts",
     "package": "vite build && electron-builder --dir -c electron-builder.json",
     "package:installer": "vite build && electron-builder --win nsis --dir -c electron-builder.json",
-    "package:exe": "vite build && electron-builder --win -c electron-builder.json"
+    "package:exe": "vite build && electron-builder --win -c electron-builder.json",
+    "build:exe": "npx electron-builder --win"
   },
   "dependencies": {
     "@stream-app/shared": "*",
