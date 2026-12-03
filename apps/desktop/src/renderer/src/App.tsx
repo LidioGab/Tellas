@@ -15,7 +15,6 @@ import { DesktopSource, VIDEO_QUALITY_PRESETS, WindowsAudioEnvironment, AudioCap
 import { SourcePickerModal } from './components/SourcePickerModal';
 import { WindowControls } from './components/WindowControls';
 import { StreamPublisher } from './components/StreamPublisher';
-import { StreamViewer } from './components/StreamViewer';
 import { TellasLogo } from './components/TellasLogo';
 import { AppUpdateControl } from './components/AppUpdateControl';
 import {
@@ -49,6 +48,7 @@ import {
 } from 'lucide-react';
 
 import { StageGrid } from './components/StageGrid';
+import { CameraCaptureSession } from './video/cameraCaptureSession';
 import { cameraUnavailableReason, screenShareUnavailableReason, readMediaCapabilities, cameraCaptureErrorMessage } from './video/mediaCapabilities';
 
 import { useLayoutMode } from './hooks/useLayoutMode';
@@ -153,12 +153,12 @@ export const App: React.FC = () => {
 
   // Stream state
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
-  const [watchModalOpen, setWatchModalOpen] = useState<boolean>(false);
   const [selectedStreamParticipantId, setSelectedStreamParticipantId] = useState<string | null>(null);
   const [selectedSource, setSelectedSource] = useState<DesktopSource | null>(null);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStreams, setRemoteStreams] = useState<Map<string, RemoteStreamItem>>(new Map());
   const [remoteCameraStreams, setRemoteCameraStreams] = useState<Map<string, MediaStream>>(new Map());
+  const [activeCameraParticipants, setActiveCameraParticipants] = useState<Set<string>>(() => new Set());
   const [activeStreamers, setActiveStreamers] = useState<Map<string, ActiveStreamerInfo>>(new Map());
   const [streamViewers, setStreamViewers] = useState<Map<string, StreamViewerInfo[]>>(new Map());
   const [isStreamLoading, setIsStreamLoading] = useState<boolean>(false);
@@ -178,12 +178,20 @@ export const App: React.FC = () => {
   const [cameraErrorMessage, setCameraErrorMessage] = useState<string | null>(null);
   const [cameraLoadingParticipants, setCameraLoadingParticipants] = useState<Set<string>>(() => new Set());
   const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  cameraStreamRef.current = cameraStream;
   const cameraOperationRef = useRef(false);
-  const cameraGenerationRef = useRef(0);
+  const cameraFacingRef = useRef<'user' | 'environment'>('user');
+  const cameraCaptureRef = useRef(new CameraCaptureSession());
+  const [isCameraPublished, setIsCameraPublished] = useState(false);
+  const [cameraPublishError, setCameraPublishError] = useState<string | null>(null);
   const [stageViewMode, setStageViewMode] = useState<'grid' | 'focus'>('grid');
   const [focusedStreamId, setFocusedStreamId] = useState<string | null>(null);
 
-  useEffect(() => () => { cameraGenerationRef.current += 1; }, [roomId]);
+  useEffect(() => () => {
+    cameraCaptureRef.current.stop(cameraStreamRef.current);
+    cameraStreamRef.current = null;
+  }, [roomId]);
 
   // Device & layout classification (DESKTOP, MOBILE_PORTRAIT, MOBILE_LANDSCAPE)
   const { layoutMode, isFullscreen } = useLayoutMode();
@@ -204,6 +212,7 @@ export const App: React.FC = () => {
   const hasAnyRemoteStream = remoteStreams.size > 0;
   const hasAnyActiveStreamer = activeStreamers.size > 0;
   const selectedStreamParticipantIdRef = useRef<string | null>(null);
+  const watchRequestRef = useRef(0);
   const localStreamRef = useRef<MediaStream | null>(null);
   const stoppingPublicationRef = useRef(false);
   const roomMembershipReadyRef = useRef(false);
@@ -241,6 +250,10 @@ export const App: React.FC = () => {
   );
 
   const resetLostRoom = useCallback(async (message: string) => {
+    cameraCaptureRef.current.stop();
+    setCameraStream(null); setIsCameraPublished(false); setCameraPublishError(null);
+    cameraOperationRef.current = false;
+    setActiveCameraParticipants(new Set());
     if (roomLossHandledRef.current) return;
     roomLossHandledRef.current = true;
     roomMembershipReadyRef.current = false;
@@ -280,7 +293,6 @@ export const App: React.FC = () => {
     setStreamError(null);
     setIsStreaming(false);
     setStreamingIdentity(null);
-    setWatchModalOpen(false);
     await cloudflareRealtimeService.disconnect();
     cloudflareRealtimeService.setSessionToken(null);
     cloudflareRealtimeService.setDiagnosticContext(null, null);
@@ -403,6 +415,7 @@ export const App: React.FC = () => {
           });
           return;
         }
+        if (info.participantId !== selectedStreamParticipantIdRef.current) return;
         setRemoteStreams((prev) =>
           new Map(prev).set(info.participantId, {
             stream: info.stream,
@@ -433,7 +446,17 @@ export const App: React.FC = () => {
       onError: (error: Error) => {
         console.error('[App] Cloudflare Realtime error:', error);
       },
-      onPublicationRecoveryFailed: (error: Error) => {
+      onCameraPublicationChanged: (published: boolean) => {
+        if (cameraCaptureRef.current.stream) setIsCameraPublished(published);
+      },
+      onPublicationRecoveryFailed: (error: Error, sources?: { screen: boolean; camera: boolean }) => {
+        if (sources?.camera) {
+          setIsCameraPublished(false);
+          setCameraPublishError("Falha ao reconectar a camera. Tente enviar novamente.");
+          setIsCameraLoading(false);
+          cameraOperationRef.current = false;
+        }
+        if (sources && !sources.screen) return;
         console.error('[App] Cloudflare publication recovery failed:', error);
         const stream = localStreamRef.current;
         stream?.getVideoTracks().forEach((track) => { track.onended = null; });
@@ -466,7 +489,6 @@ export const App: React.FC = () => {
         });
         if (participantId === selectedStreamParticipantIdRef.current) {
           setSelectedStreamParticipantId(null);
-          setWatchModalOpen(false);
           setIsStreamLoading(false);
         }
       },
@@ -502,6 +524,11 @@ export const App: React.FC = () => {
     });
 
     socket.on('user-left', ({ socketId, participantId }: any) => {
+      if (participantId) setActiveCameraParticipants((previous) => {
+        const next = new Set(previous);
+        next.delete(participantId);
+        return next;
+      });
       console.log('[App] user-left received:', { socketId, participantId });
       setMembers((prev) =>
         prev.filter((m) => {
@@ -539,7 +566,6 @@ export const App: React.FC = () => {
         }
         if (participantId === selectedStreamParticipantIdRef.current) {
           setSelectedStreamParticipantId(null);
-          setWatchModalOpen(false);
           setIsStreamLoading(false);
         }
       }
@@ -591,12 +617,8 @@ export const App: React.FC = () => {
           next.delete(participantId);
           return next;
         });
-        setRemoteCameraStreams((prev) => {
-          if (!prev.has(participantId)) return prev;
-          const next = new Map(prev);
-          next.delete(participantId);
-          return next;
-        });
+        // Screen publication and camera capture have independent lifetimes.
+        // Keep the camera stream and its mounted player during the downgrade.
         setActiveStreamers((prev) => {
           const next = new Map(prev);
           next.delete(participantId);
@@ -609,16 +631,14 @@ export const App: React.FC = () => {
         });
         if (cloudflareRealtimeService.subscribedParticipantId === participantId
           && !cloudflareRealtimeService.cameraOnlySubscription) {
-          const cameraWasActive = remoteCameraStreams.has(participantId);
-          void cloudflareRealtimeService.unsubscribeFromParticipant(participantId, true, 'stream-stopped')
-            .then(() => cameraWasActive
-              ? cloudflareRealtimeService.subscribeToParticipant(participantId, true)
-              : undefined)
+          const cameraWasActive = cloudflareRealtimeService.hasRemoteCamera(participantId);
+          void (cameraWasActive
+            ? cloudflareRealtimeService.subscribeToParticipant(participantId, true)
+            : cloudflareRealtimeService.unsubscribeFromParticipant(participantId, true, 'stream-stopped'))
             .catch((error) => console.warn('[App] Failed to retain camera subscription after screen stopped:', error));
         }
         if (participantId === selectedStreamParticipantIdRef.current) {
           setSelectedStreamParticipantId(null);
-          setWatchModalOpen(false);
           setIsStreamLoading(false);
         }
       } else {
@@ -630,7 +650,6 @@ export const App: React.FC = () => {
         setRemoteStreams(new Map());
         setRemoteCameraStreams(new Map());
         setStreamingIdentity(null);
-        setWatchModalOpen(false);
       }
     });
 
@@ -646,6 +665,24 @@ export const App: React.FC = () => {
 
     socket.on('camera-track-updated', ({ participantId, active }: { participantId?: string; active?: boolean } = {}) => {
       if (!participantId || participantId === myParticipantId) return;
+      setActiveCameraParticipants((previous) => {
+        const next = new Set(previous);
+        if (active) next.add(participantId);
+        else next.delete(participantId);
+        return next;
+      });
+      if (!active) {
+        setRemoteCameraStreams((previous) => {
+          const next = new Map(previous);
+          next.delete(participantId);
+          return next;
+        });
+        setCameraLoadingParticipants((previous) => {
+          const next = new Set(previous);
+          next.delete(participantId);
+          return next;
+        });
+      }
       const subscribedParticipantId = cloudflareRealtimeService.subscribedParticipantId;
       if (active && subscribedParticipantId === participantId) {
         void cloudflareRealtimeService.refreshSubscription(participantId)
@@ -821,6 +858,7 @@ export const App: React.FC = () => {
   }, [lastRoomId]);
 
   const handleCreateRoom = useCallback(() => {
+    setActiveCameraParticipants(new Set());
     const identity = getEffectiveIdentity();
     try {
       sessionStorage.removeItem('tellas_session_token');
@@ -858,6 +896,7 @@ export const App: React.FC = () => {
   const joinRoom = useCallback((requestedRoomId: string, fromLastRoomShortcut = false) => {
     const cleanRoomId = requestedRoomId.trim().toUpperCase();
     if (!cleanRoomId || isJoiningRoom) return;
+    setActiveCameraParticipants(new Set());
 
     setIsJoiningRoom(true);
     const identity = getEffectiveIdentity();
@@ -928,6 +967,10 @@ export const App: React.FC = () => {
   }, [isJoiningRoom, joinRoom]);
 
   const handleLeaveRoom = useCallback(() => {
+    cameraCaptureRef.current.stop();
+    setIsCameraPublished(false); setCameraPublishError(null);
+    cameraOperationRef.current = false;
+    setActiveCameraParticipants(new Set());
     roomMembershipReadyRef.current = false;
     const stream = localStreamRef.current;
     stream?.getTracks().forEach((track) => { track.onended = null; track.stop(); });
@@ -969,82 +1012,99 @@ export const App: React.FC = () => {
     setIsStreamLoading(false);
     setStreamError(null);
     setStreamingIdentity(null);
-    setWatchModalOpen(false);
   }, [roomId, cameraStream]);
 
-  const handleToggleCamera = useCallback(async () => {
+  const publishCurrentCamera = useCallback(async () => {
+    const capture = cameraCaptureRef.current;
+    const stream = capture.stream;
+    const version = capture.version;
+    const track = stream?.getVideoTracks()[0];
+    if (!stream || !track || track.readyState !== 'live') return;
+    cameraOperationRef.current = true;
+    setIsCameraLoading(true); setCameraPublishError(null);
+    try {
+      await ensureRoomMembershipReady();
+      if (!capture.isCurrent(version, stream)) return;
+      socket.emit('camera-loading', { roomId, loading: true });
+      await cloudflareRealtimeService.setCameraTrack(track);
+      if (capture.isCurrent(version, stream)) setIsCameraPublished(true);
+    } catch (error) {
+      if (!capture.isCurrent(version, stream)) return;
+      console.error('[Camera][PUBLICATION_FAILED]', { name: error instanceof Error ? error.name : 'Error', message: error instanceof Error ? error.message : String(error) });
+      setIsCameraPublished(false);
+      setCameraPublishError('A c\u00e2mera est\u00e1 ligada s\u00f3 para voc\u00ea. N\u00e3o foi poss\u00edvel enviar o v\u00eddeo. Tente novamente.');
+    } finally {
+      if (capture.isCurrent(version, stream)) {
+        cameraOperationRef.current = false;
+        setIsCameraLoading(false);
+        socket.emit('camera-loading', { roomId, loading: false });
+      }
+    }
+  }, [ensureRoomMembershipReady, roomId]);
+
+  const startCamera = useCallback(async (facing: 'user' | 'environment', requireFacing = false) => {
+    const capture = cameraCaptureRef.current;
     if (cameraOperationRef.current || !roomId) return;
     const unavailableReason = cameraUnavailableReason(readMediaCapabilities());
-    if (!isCameraActive && unavailableReason) {
-      setCameraErrorMessage(unavailableReason);
-      return;
-    }
+    if (unavailableReason) { setCameraErrorMessage(unavailableReason); return; }
+    const version = capture.begin();
     cameraOperationRef.current = true;
-    const generation = cameraGenerationRef.current;
-    setIsCameraLoading(true);
-    setCameraErrorMessage(null);
+    setIsCameraLoading(true); setCameraErrorMessage(null); setCameraPublishError(null);
     try {
-      if (isCameraActive) {
-        cameraStream?.getTracks().forEach((track) => track.stop());
-        setCameraStream(null);
-        setIsCameraActive(false);
-        try {
-          await cloudflareRealtimeService.setCameraTrack(null);
-        } catch (error) {
-          console.error('[Camera] Failed to unpublish camera:', error);
-        }
+      await ensureRoomMembershipReady();
+      if (!capture.isCurrent(version)) return;
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: requireFacing ? { exact: facing } : { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false,
+      });
+      if (!capture.attach(stream, version, () => {
+        console.warn('[Camera][CAPTURE_ENDED]', { version });
+        cameraOperationRef.current = false;
+        setCameraStream(null); setIsCameraActive(false); setIsCameraPublished(false); setIsCameraLoading(false); setCameraPublishError(null);
+        setCameraErrorMessage('A captura da c\u00e2mera foi encerrada pelo dispositivo ou navegador. Verifique as permiss\u00f5es e tente ligar novamente.');
         socket.emit('camera-loading', { roomId, loading: false });
-      } else {
-        let cameraPublished = false;
-        try {
-          const stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: { ideal: 'user' }, width: { ideal: 1280 }, height: { ideal: 720 } },
-            audio: false,
-          });
-          if (generation !== cameraGenerationRef.current) {
-            stream.getTracks().forEach((track) => track.stop());
-            return;
-          }
-          socket.emit('camera-loading', { roomId, loading: true });
-          stream.getVideoTracks().forEach((track) => {
-            track.addEventListener('ended', () => {
-              if (generation !== cameraGenerationRef.current) return;
-              void cloudflareRealtimeService.setCameraTrack(null).catch((error) => {
-                console.error('[Camera] Failed to unpublish ended camera track:', error);
-              });
-              setCameraStream((currentStream) => currentStream === stream ? null : currentStream);
-              setIsCameraActive(false);
-              socket.emit('camera-loading', { roomId, loading: false });
-            }, { once: true });
-          });
-          setCameraStream(stream);
-          setIsCameraActive(true);
-          if (stream.getVideoTracks()[0]) {
-            try {
-              await cloudflareRealtimeService.setCameraTrack(stream.getVideoTracks()[0]);
-              cameraPublished = true;
-            } catch (error) {
-              console.error('[Camera] Failed to publish camera:', error);
-              stream.getTracks().forEach((track) => track.stop());
-              if (generation === cameraGenerationRef.current) {
-                setCameraStream(null);
-                setIsCameraActive(false);
-                setCameraErrorMessage('Não foi possível enviar a câmera aos participantes. Verifique a conexão e tente ligar novamente.');
-              }
-            }
-          }
-        } catch (err) {
-          console.error('[Camera] Could not access camera:', err);
-          if (generation === cameraGenerationRef.current) setCameraErrorMessage(cameraCaptureErrorMessage(err));
-        } finally {
-          if (!cameraPublished && generation === cameraGenerationRef.current) socket.emit('camera-loading', { roomId, loading: false });
-        }
+        void cloudflareRealtimeService.setCameraTrack(null).catch((error) => console.warn('[Camera][ENDED_CLEANUP_FAILED]', error));
+      })) return;
+      cameraFacingRef.current = (stream.getVideoTracks()[0].getSettings().facingMode as 'user' | 'environment') || facing;
+      cameraStreamRef.current = stream;
+      setCameraStream(stream); setIsCameraActive(true); setIsCameraPublished(false);
+      await publishCurrentCamera();
+    } catch (error) {
+      if (capture.isCurrent(version)) {
+        setIsCameraActive(false); setIsCameraPublished(false);
+        setCameraErrorMessage(cameraCaptureErrorMessage(error));
+        void cloudflareRealtimeService.setCameraTrack(null).catch(() => undefined);
       }
     } finally {
-      cameraOperationRef.current = false;
-      setIsCameraLoading(false);
+      if (capture.isCurrent(version) && !capture.stream) {
+        cameraOperationRef.current = false; setIsCameraLoading(false);
+      }
     }
-  }, [isCameraActive, cameraStream, roomId]);
+  }, [ensureRoomMembershipReady, publishCurrentCamera, roomId]);
+
+  const handleToggleCamera = useCallback(async () => {
+    const capture = cameraCaptureRef.current;
+    if (capture.stream || cameraStreamRef.current || isCameraActive) {
+      capture.stop(cameraStreamRef.current);
+      cameraStreamRef.current = null;
+      cameraOperationRef.current = false;
+      setCameraStream(null); setIsCameraActive(false); setIsCameraPublished(false);
+      setIsCameraLoading(false); setCameraPublishError(null);
+      socket.emit('camera-loading', { roomId, loading: false });
+      void cloudflareRealtimeService.setCameraTrack(null).catch((error) => console.warn('[Camera][UNPUBLISH_FAILED]', error));
+      return;
+    }
+    await startCamera(cameraFacingRef.current);
+  }, [isCameraActive, roomId, startCamera]);
+
+  const handleRotateCamera = useCallback(async () => {
+    if (cameraOperationRef.current || !cameraCaptureRef.current.stream) return;
+    const facing = cameraFacingRef.current === 'user' ? 'environment' : 'user';
+    // Mobile devices often cannot open front and rear capture simultaneously.
+    cameraCaptureRef.current.stop(cameraStreamRef.current);
+    cameraStreamRef.current = null;
+    setCameraStream(null);
+    await startCamera(facing, true);
+  }, [startCamera]);
 
   const copyRoomCode = useCallback(() => {
     navigator.clipboard.writeText(roomId);
@@ -1329,15 +1389,33 @@ export const App: React.FC = () => {
     setStreamError(null);
   }, []);
 
+  const handleRetryRemoteVideo = useCallback((participantId: string, source: 'screen' | 'camera') => {
+    if (source === 'screen') setStreamError(null);
+    void cloudflareRealtimeService.retryRemoteVideo(participantId, source).catch((error) => {
+      const message = error instanceof Error ? error.message : 'Não foi possível reconectar o vídeo.';
+      if (source === 'camera') setCameraErrorMessage(message);
+      else { setIsStreamLoading(false); setStreamError(message); }
+    });
+  }, []);
+
   const handleWatchStream = useCallback(async (participantId: string) => {
+    if (participantId === selectedStreamParticipantIdRef.current
+      && cloudflareRealtimeService.subscribedParticipantId === participantId
+      && !cloudflareRealtimeService.cameraOnlySubscription) return;
+    const request = ++watchRequestRef.current;
+    setRemoteStreams(new Map());
+    selectedStreamParticipantIdRef.current = participantId;
     setSelectedStreamParticipantId(participantId);
-    setWatchModalOpen(true);
+    setStageViewMode('grid');
+    setFocusedStreamId(null);
     setIsStreamLoading(true);
     setStreamError(null);
     try {
       await ensureRoomMembershipReady();
+      if (request !== watchRequestRef.current || selectedStreamParticipantIdRef.current !== participantId) return;
       await cloudflareRealtimeService.subscribeToParticipant(participantId);
     } catch (error) {
+      if (request !== watchRequestRef.current || selectedStreamParticipantIdRef.current !== participantId) return;
       if (isRoomNotFoundError(error)) {
         await resetLostRoom('A sala foi encerrada no servidor. Crie ou entre em uma nova sala.');
         return;
@@ -1349,28 +1427,29 @@ export const App: React.FC = () => {
   }, [ensureRoomMembershipReady, resetLostRoom]);
 
   const handleStopWatch = useCallback(async () => {
+    setStageViewMode('grid');
+    setFocusedStreamId(null);
     const target = selectedStreamParticipantIdRef.current;
-    const cameraWasActive = target ? remoteCameraStreams.has(target) : false;
-    if (target) {
-      await cloudflareRealtimeService.unsubscribeFromParticipant(target);
-      if (cameraWasActive) {
-        await cloudflareRealtimeService.subscribeToParticipant(target, true).catch((error) => {
-          console.warn('[App] Failed to resume camera-only subscription:', error);
-        });
-      }
-    }
+    const request = ++watchRequestRef.current;
+    selectedStreamParticipantIdRef.current = null;
     setSelectedStreamParticipantId(null);
-    setWatchModalOpen(false);
     setIsStreamLoading(false);
     setStreamError(null);
-  }, [remoteCameraStreams]);
+    const subscribedTarget = cloudflareRealtimeService.subscribedParticipantId;
+    const cameraTarget = target && (remoteCameraStreams.has(target) || activeCameraParticipants.has(target)) ? target
+      : subscribedTarget && (remoteCameraStreams.has(subscribedTarget) || activeCameraParticipants.has(subscribedTarget)) ? subscribedTarget : null;
+    if (target) {
+      setRemoteStreams(new Map());
+      const targets = new Set([target, subscribedTarget].filter((id): id is string => Boolean(id)));
+      await Promise.all([...targets].map((id) => cameraTarget === id && request === watchRequestRef.current
+        ? cloudflareRealtimeService.subscribeToParticipant(id, true)
+        : cloudflareRealtimeService.unsubscribeFromParticipant(id))).catch((error) => {
+        console.warn('[App] Failed to clean up stopped inline player:', error);
+      });
+    }
+  }, [remoteCameraStreams, activeCameraParticipants]);
 
   const currentPreset = VIDEO_QUALITY_PRESETS[qualityPreset];
-
-  // Active stream entry for watch modal (supports multiple concurrent streams)
-  const activeStreamEntry = selectedStreamParticipantId && remoteStreams.has(selectedStreamParticipantId)
-    ? [selectedStreamParticipantId, remoteStreams.get(selectedStreamParticipantId)!] as [string, RemoteStreamItem]
-    : null;
 
   const displayStreamersList = React.useMemo(() => {
     const list: Array<{ id: string; displayName: string }> = [];
@@ -1426,7 +1505,7 @@ export const App: React.FC = () => {
 
         {/* Right: Version & Profile with dropdown */}
         <div className="flex items-center gap-2 sm:gap-3 shrink-0 h-full no-drag" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
-          <AppUpdateControl mediaActive={isStreaming || watchModalOpen} />
+          <AppUpdateControl mediaActive={isStreaming || Boolean(selectedStreamParticipantId)} />
 
           <div className="flex items-center gap-1.5 px-2 py-1 rounded-md">
             <div className="relative shrink-0">
@@ -1587,6 +1666,7 @@ export const App: React.FC = () => {
             )}
               <StageGrid
                 mobile
+                onRetryRemoteVideo={handleRetryRemoteVideo}
                 isScreenShareLoading={isStartingStream}
                 members={members}
                 currentUser={{
@@ -1596,19 +1676,29 @@ export const App: React.FC = () => {
                 }}
                 cameraStream={cameraStream}
                 isCameraActive={isCameraActive}
+                isCameraPublished={isCameraPublished}
+                cameraPublishError={cameraPublishError}
+                onRetryCamera={() => { if (!cameraOperationRef.current) void publishCurrentCamera(); }}
                 isCameraLoading={isCameraLoading}
                 cameraLoadingParticipants={cameraLoadingParticipants}
                 localStream={localStream}
                 isStreaming={isStreaming}
                 remoteStreams={remoteStreams}
                 remoteCameraStreams={remoteCameraStreams}
+                activeCameraParticipants={activeCameraParticipants}
                 activeStreamers={activeStreamers}
                 streamViewers={streamViewers}
                 viewMode={stageViewMode}
                 focusedStreamId={focusedStreamId}
                 qualityPreset={qualityPreset}
+                watchingParticipantId={selectedStreamParticipantId}
+                isWatchLoading={isStreamLoading}
+                watchError={streamError}
+                onFirstVideoFrame={handleFirstVideoFrame}
+                onStopWatch={() => void handleStopWatch()}
                 onWatchStream={(pid) => void handleWatchStream(pid)}
                 onToggleCamera={handleToggleCamera}
+                onRotateCamera={handleRotateCamera}
                 onToggleScreenShare={isStreaming ? handleStopStream : handleOpenSharePicker}
                 onChangeQuality={handleQualityChange}
                 onLeaveRoom={handleLeaveRoom}
@@ -1748,6 +1838,7 @@ export const App: React.FC = () => {
               )}
 
               <StageGrid
+                onRetryRemoteVideo={handleRetryRemoteVideo}
                 isScreenShareLoading={isStartingStream}
                 members={members}
                 currentUser={{
@@ -1757,19 +1848,29 @@ export const App: React.FC = () => {
                 }}
                 cameraStream={cameraStream}
                 isCameraActive={isCameraActive}
+                isCameraPublished={isCameraPublished}
+                cameraPublishError={cameraPublishError}
+                onRetryCamera={() => { if (!cameraOperationRef.current) void publishCurrentCamera(); }}
                 isCameraLoading={isCameraLoading}
                 cameraLoadingParticipants={cameraLoadingParticipants}
                 localStream={localStream}
                 isStreaming={isStreaming}
                 remoteStreams={remoteStreams}
                 remoteCameraStreams={remoteCameraStreams}
+                activeCameraParticipants={activeCameraParticipants}
                 activeStreamers={activeStreamers}
                 streamViewers={streamViewers}
                 viewMode={stageViewMode}
                 focusedStreamId={focusedStreamId}
                 qualityPreset={qualityPreset}
+                watchingParticipantId={selectedStreamParticipantId}
+                isWatchLoading={isStreamLoading}
+                watchError={streamError}
+                onFirstVideoFrame={handleFirstVideoFrame}
+                onStopWatch={() => void handleStopWatch()}
                 onWatchStream={(pid) => void handleWatchStream(pid)}
                 onToggleCamera={handleToggleCamera}
+                onRotateCamera={handleRotateCamera}
                 onToggleScreenShare={isStreaming ? handleStopStream : handleOpenSharePicker}
                 onChangeQuality={handleQualityChange}
                 onLeaveRoom={handleLeaveRoom}
@@ -1781,28 +1882,6 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* ── Watch Modal (Theatre Mode) ─────────────────────────────────── */}
-      {watchModalOpen && selectedStreamParticipantId && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-6 animate-in fade-in duration-150"
-          onClick={(e) => { if (e.target === e.currentTarget) void handleStopWatch(); }}
-        >
-          <div className="relative w-full max-w-[94vw] lg:max-w-6xl max-h-[90vh] aspect-video flex items-center justify-center animate-in zoom-in-95 duration-150">
-            <StreamViewer
-              remoteStream={activeStreamEntry?.[1].stream || null}
-              peerId={selectedStreamParticipantId}
-              streamerName={activeStreamers.get(selectedStreamParticipantId)?.displayName || activeStreamEntry?.[1].displayName}
-              roomId={roomId}
-              memberCount={members.length}
-              viewers={streamViewers.get(selectedStreamParticipantId) || []}
-              onClose={() => void handleStopWatch()}
-              isLoading={isStreamLoading}
-              errorMessage={streamError}
-              onFirstVideoFrame={handleFirstVideoFrame}
-            />
-          </div>
-        </div>
-      )}
 
       {/* ── Action Confirmation Modal (Kick / Transfer Host) ── */}
       {actionModal && (

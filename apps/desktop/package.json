@@ -1,6 +1,6 @@
 {
   "name": "@stream-app/desktop",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "Tellas — Compartilhamento de tela em tempo real com áudio isolado",
   "author": "Tellas",
   "private": true,
@@ -11,6 +11,7 @@
     "build:renderer": "vite build",
     "build": "npm run build:electron && npm run build:renderer",
     "test:updater": "tsx tests/auto-updater-mvp.ts",
+    "test:media": "tsx tests/media-reliability.ts && tsx tests/mobile-media-controls.tsx",
     "package": "vite build && electron-builder --dir -c electron-builder.json",
     "package:installer": "vite build && electron-builder --win nsis --dir -c electron-builder.json",
     "package:exe": "vite build && electron-builder --win -c electron-builder.json",

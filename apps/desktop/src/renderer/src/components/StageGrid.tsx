@@ -7,6 +7,7 @@ import {
   Minimize2,
   Video,
   VideoOff,
+  SwitchCamera,
   Loader2,
   Monitor,
   MonitorUp,
@@ -16,6 +17,10 @@ import {
 } from 'lucide-react';
 import type { DesktopSource, StreamViewerInfo } from '@stream-app/shared';
 import { cameraUnavailableReason, screenShareUnavailableReason, readMediaCapabilities } from '../video/mediaCapabilities';
+import { useVideoPlayback } from '../video/useVideoPlayback';
+import { VideoPlaybackOverlay } from './VideoPlaybackOverlay';
+import { StreamViewer } from './StreamViewer';
+import { buildStageTiles } from '../video/stageTiles';
 
 export interface ParticipantItem {
   participantId?: string;
@@ -34,8 +39,15 @@ export interface StreamItem {
 }
 
 interface StageGridProps {
+  activeCameraParticipants?: Set<string>;
   mobile?: boolean;
   isScreenShareLoading?: boolean;
+  onRetryRemoteVideo?: (id: string, source: 'screen' | 'camera') => void;
+  watchingParticipantId?: string | null;
+  isWatchLoading?: boolean;
+  watchError?: string | null;
+  onStopWatch?: () => void;
+  onFirstVideoFrame?: () => void;
   members: ParticipantItem[];
   currentUser: {
     name: string;
@@ -44,6 +56,9 @@ interface StageGridProps {
   };
   cameraStream: MediaStream | null;
   isCameraActive: boolean;
+  isCameraPublished?: boolean;
+  cameraPublishError?: string | null;
+  onRetryCamera?: () => void;
   isCameraLoading: boolean;
   cameraLoadingParticipants: Set<string>;
   localStream: MediaStream | null;
@@ -57,11 +72,12 @@ interface StageGridProps {
   qualityPreset: string;
   onWatchStream: (participantId: string) => void;
   onToggleCamera: () => void;
+  onRotateCamera?: () => void;
   onToggleScreenShare: () => void;
   onChangeQuality: (preset: string) => void;
   onLeaveRoom: () => void;
   onToggleViewMode: (mode: 'grid' | 'focus') => void;
-  onSelectFocus: (id: string) => void;
+  onSelectFocus: (id: string | null) => void;
 }
 
 // Visual themes for participant tiles matching the reference design
@@ -143,20 +159,13 @@ const AvatarGraphic: React.FC<{ themeType: string; name: string }> = ({ themeTyp
   );
 };
 
-const CameraVideo: React.FC<{ stream: MediaStream; muted: boolean; expanded?: boolean }> = ({ stream, muted, expanded = false }) => {
+const CameraVideo: React.FC<{ stream: MediaStream; muted: boolean; expanded?: boolean; onRetry?: () => void; visible?: boolean }> = ({ stream, muted, expanded = false, onRetry, visible = true }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
 
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.srcObject = stream;
-    void video.play().catch(() => undefined);
-    return () => {
-      video.srcObject = null;
-    };
-  }, [stream]);
+  const playback = useVideoPlayback(videoRef, stream, undefined, visible);
 
   return (
+    <>
     <video
       ref={videoRef}
       autoPlay
@@ -164,6 +173,8 @@ const CameraVideo: React.FC<{ stream: MediaStream; muted: boolean; expanded?: bo
       playsInline
       className={`absolute inset-0 h-full w-full ${expanded ? 'object-contain' : 'object-cover'}`}
     />
+    <VideoPlaybackOverlay state={playback.state} onRetry={() => { playback.retry(); if (playback.state === 'failed') onRetry?.(); }} />
+    </>
   );
 };
 
@@ -179,6 +190,19 @@ const VideoTile: React.FC<{
   showWatchButton?: boolean;
   fill?: boolean;
   onExpand?: () => void;
+  onCollapse?: () => void;
+  onRetry?: () => void;
+  participantId?: string;
+  viewers?: StreamViewerInfo[];
+  isWatchLoading?: boolean;
+  watchError?: string | null;
+  onStopWatch?: () => void;
+  onFirstVideoFrame?: () => void;
+  initialPreferences?: { isMuted: boolean; volume: number };
+  onPreferencesChange?: (preferences: { isMuted: boolean; volume: number }) => void;
+  expandButtonRef?: (button: HTMLButtonElement | null) => void;
+  replacingWatch?: boolean;
+  interactive?: boolean;
 }> = ({
   stream,
   title,
@@ -190,21 +214,50 @@ const VideoTile: React.FC<{
   showWatchButton = false,
   fill = false,
   onExpand,
+  onCollapse,
+  onRetry,
+  participantId = '',
+  viewers = [],
+  isWatchLoading = false,
+  watchError,
+  onStopWatch,
+  onFirstVideoFrame,
+  initialPreferences,
+  onPreferencesChange,
+  expandButtonRef,
+  replacingWatch = false,
+  interactive = true,
 }) => {
     const videoRef = useRef<HTMLVideoElement>(null);
 
-    useEffect(() => {
-      const video = videoRef.current;
-      if (!video || !stream) return;
-      video.srcObject = stream;
-      void video.play().catch(() => undefined);
-      return () => {
-        video.srcObject = null;
-      };
-    }, [stream]);
+    const playback = useVideoPlayback(videoRef, stream, undefined, interactive);
+
+    if (stream && !isSelf) {
+      return (
+        <div className={`relative min-w-0 w-full overflow-hidden rounded-2xl bg-[#171717] ${fill ? 'h-full min-h-0' : 'aspect-video'}`}>
+          <StreamViewer
+            remoteStream={stream}
+            peerId={participantId}
+            streamerName={title}
+            errorMessage={watchError}
+            viewers={viewers}
+            embedded
+            onClose={onStopWatch}
+            onExpand={onExpand}
+            onCollapse={onCollapse}
+            onRetryVideo={onRetry}
+            onFirstVideoFrame={onFirstVideoFrame}
+            initialPreferences={initialPreferences}
+            onPreferencesChange={onPreferencesChange}
+            expandButtonRef={expandButtonRef}
+            interactive={interactive}
+          />
+        </div>
+      );
+    }
 
     return (
-      <div className={`relative w-full rounded-2xl overflow-hidden bg-[#171717] border border-[#262626]/40 shadow-xl group flex flex-col justify-between ${fill ? 'h-full min-h-[180px] sm:min-h-[300px]' : 'aspect-video'}`}>
+      <div className={`relative w-full rounded-2xl overflow-hidden bg-[#171717] border border-[#262626]/40 shadow-xl group flex flex-col justify-between ${fill ? 'h-full min-h-0' : 'aspect-video'}`}>
         {/* Video element */}
         {stream ? (
           <video
@@ -212,12 +265,24 @@ const VideoTile: React.FC<{
             autoPlay
             playsInline
             muted
-            className="absolute inset-0 w-full h-full object-cover"
+            className="absolute inset-0 w-full h-full object-contain"
           />
         ) : (
           <div className="absolute inset-0 flex items-center justify-center bg-[#18191D]">
-            <Monitor className="w-12 h-12 text-[#6D6F78]" />
+            <div className="flex flex-col items-center gap-2 p-4 text-center">
+              {isWatchLoading ? <Loader2 className="w-8 h-8 animate-spin text-white" /> : <Monitor className="w-12 h-12 text-[#6D6F78]" />}
+              {isWatchLoading && <span role="status" className="text-xs text-white">Conectando à transmissão...</span>}
+              {!isWatchLoading && watchError && <span role="alert" className="text-xs text-[#FCA5A5]">{watchError}</span>}
+            </div>
           </div>
+        )}
+
+        {stream && <VideoPlaybackOverlay state={playback.state} onRetry={() => { playback.retry(); if (playback.state === 'failed') onRetry?.(); }} />}
+        {stream && isSelf && (onExpand || onCollapse) && (
+          <button ref={expandButtonRef} type="button" onClick={onCollapse || onExpand} aria-label={onCollapse ? 'Recolher transmissão' : 'Ampliar transmissão'}
+            className="absolute right-3 top-3 z-20 min-h-11 min-w-11 flex items-center justify-center rounded-lg bg-black/55 text-white hover:bg-black/75">
+            {onCollapse ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+          </button>
         )}
 
         {/* Top overlay shadow */}
@@ -246,7 +311,9 @@ const VideoTile: React.FC<{
 
               {showWatchButton && onWatch && (
                 <div className="flex items-center gap-1.5">
-                  {onExpand && (
+                  {isWatchLoading && onStopWatch && <button type="button" onClick={onStopWatch}
+                    className="min-h-11 rounded-md px-3 text-xs font-semibold text-white hover:bg-white/10">Cancelar</button>}
+                  {stream && onExpand && (
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
@@ -260,14 +327,17 @@ const VideoTile: React.FC<{
                     </button>
                   )}
                   <button
+                    type="button"
+                    disabled={isWatchLoading}
+                    aria-busy={isWatchLoading}
                     onClick={(e) => {
                       e.stopPropagation();
                       onWatch();
                     }}
-                    className="min-h-11 flex items-center gap-1 px-3 py-1 rounded-md bg-[#FFFFFF] hover:bg-[#00000073] hover:text-white text-black text-xs font-semibold shadow-sm transition active:scale-95"
+                    className="min-h-11 flex items-center gap-1 px-3 py-1 rounded-md bg-[#FFFFFF] hover:bg-[#00000073] hover:text-white text-black text-xs font-semibold shadow-sm transition active:scale-95 disabled:opacity-60 disabled:cursor-wait"
                   >
                     <Play className="w-3 h-3 fill-black" />
-                    Assistir
+                    {isWatchLoading ? 'Conectando...' : watchError ? 'Tentar novamente' : replacingWatch ? 'Trocar transmissão' : 'Assistir'}
                   </button>
                 </div>
               )}
@@ -279,12 +349,22 @@ const VideoTile: React.FC<{
   };
 
 export const StageGrid: React.FC<StageGridProps> = ({
+  activeCameraParticipants = new Set(),
   mobile = false,
   isScreenShareLoading = false,
+  onRetryRemoteVideo,
+  watchingParticipantId = null,
+  isWatchLoading = false,
+  watchError = null,
+  onStopWatch,
+  onFirstVideoFrame,
   members,
   currentUser,
   cameraStream,
   isCameraActive,
+  isCameraPublished = true,
+  cameraPublishError,
+  onRetryCamera,
   isCameraLoading,
   cameraLoadingParticipants,
   localStream,
@@ -298,6 +378,7 @@ export const StageGrid: React.FC<StageGridProps> = ({
   qualityPreset,
   onWatchStream,
   onToggleCamera,
+  onRotateCamera,
   onToggleScreenShare,
   onChangeQuality,
   onLeaveRoom,
@@ -310,6 +391,21 @@ export const StageGrid: React.FC<StageGridProps> = ({
   const cameraExpandButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const lastFocusedCameraIdRef = useRef<string | null>(null);
   const controlsIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const streamPreferencesRef = useRef(new Map<string, { isMuted: boolean; volume: number }>());
+  const streamExpandButtonRefs = useRef(new Map<string, HTMLButtonElement>());
+  const lastExpandedStreamRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (viewMode === 'focus') lastExpandedStreamRef.current = focusedStreamId;
+    else if (lastExpandedStreamRef.current) {
+      streamExpandButtonRefs.current.get(lastExpandedStreamRef.current)?.focus();
+      lastExpandedStreamRef.current = null;
+    }
+  }, [viewMode, focusedStreamId]);
+
+  useEffect(() => {
+    setFocusedCameraId(null);
+  }, [watchingParticipantId]);
   const capabilities = readMediaCapabilities();
   const cameraUnavailable = cameraUnavailableReason(capabilities);
   const screenShareUnavailable = screenShareUnavailableReason(capabilities);
@@ -327,12 +423,16 @@ export const StageGrid: React.FC<StageGridProps> = ({
 
   const participantCameras = members.map((member, index) => {
     const isSelf = Boolean(member.isSelf
-      || member.participantId === currentUser.participantId
-      || member.identity === currentUser.name);
+      || (member.participantId && currentUser.participantId
+        ? member.participantId === currentUser.participantId
+        : member.identity === currentUser.name));
     return {
       id: member.participantId || member.socketId || `${member.identity}-${index}`,
       member,
       isSelf,
+      cameraEnabled: isSelf ? isCameraActive || isCameraLoading
+        : Boolean(member.participantId && (activeCameraParticipants.has(member.participantId)
+          || remoteCameraStreams.has(member.participantId) || cameraLoadingParticipants.has(member.participantId))),
       stream: isSelf
         ? (isCameraActive ? cameraStream : null)
         : (member.participantId ? remoteCameraStreams.get(member.participantId) : null),
@@ -434,57 +534,43 @@ export const StageGrid: React.FC<StageGridProps> = ({
     });
   });
 
-  // When in focus mode and a specific stream is chosen
-  const focusedStream = focusedStreamId
-    ? allStreamersList.find((s) => s.id === focusedStreamId) || allStreamersList[0]
-    : allStreamersList[0];
+  const expandedStream = viewMode === 'focus'
+    ? allStreamersList.find((streamer) => streamer.id === focusedStreamId && streamer.stream)
+    : undefined;
+  const hasFocus = Boolean(focusedCamera || expandedStream);
+  const tiles = buildStageTiles(participantCameras, allStreamersList.map((streamer) => streamer.id));
+  const singleTile = !hasFocus && tiles.length === 1;
+
+
+  useEffect(() => {
+    if (viewMode === 'focus' && !expandedStream) {
+      onToggleViewMode('grid');
+      onSelectFocus(null);
+    }
+  }, [viewMode, Boolean(expandedStream), onToggleViewMode, onSelectFocus]);
+
+  useEffect(() => {
+    if (!expandedStream?.isLocal) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onToggleViewMode('grid');
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [expandedStream?.isLocal, onToggleViewMode]);
 
   return (
     <div className="flex-1 min-h-0 min-w-0 flex flex-col h-full bg-[#0A0A0A] relative overflow-hidden select-none">
       {/* ── Main Stage Area: Grid or Focus Mode ──────────────────────── */}
-      <div className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-2 sm:p-5 ${mobile ? '' : 'pb-28'}`}>
-        {focusedCamera?.stream ? (
-          <div className="relative h-full min-h-[180px] sm:min-h-[300px] overflow-hidden rounded-2xl bg-black border border-[#262626]/40">
-            <CameraVideo stream={focusedCamera.stream} muted expanded />
-            <button
-              autoFocus
-              onClick={closeCameraFocus}
-              title="Recolher câmera (Esc)"
-              aria-label="Recolher câmera"
-              className="absolute right-3 top-3 z-20 min-h-11 min-w-11 flex items-center justify-center p-2 rounded-lg bg-black/55 hover:bg-black/75 text-white transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-white"
-            >
-              <Minimize2 className="w-4 h-4" />
-            </button>
-            <div className="absolute inset-x-0 bottom-0 p-3 bg-gradient-to-t from-black/75 to-transparent text-white text-sm font-medium">
-              {focusedCamera.member.identity}{focusedCamera.isSelf ? ' (você)' : ''}
-            </div>
-          </div>
-        ) : viewMode === 'focus' && focusedStream ? (
-          /* Focus Mode: Prominent large stream with row of peers */
-          <div className="relative h-full flex flex-col gap-4">
-            <button
-              onClick={() => onToggleViewMode('grid')}
-              title="Recolher transmissão"
-              className="absolute right-3 top-3 z-20 min-h-11 min-w-11 flex items-center justify-center p-2 rounded-lg bg-black/55 hover:bg-black/75 text-white transition"
-            >
-              <Minimize2 className="w-4 h-4" />
-            </button>
-            <div className="flex-1 min-h-[180px] sm:min-h-[300px]">
-              <VideoTile
-                stream={focusedStream.stream}
-                title={`${focusedStream.displayName} - Transmissão de Tela`}
-                isLive
-                isSelf={focusedStream.isLocal}
-                viewersCount={focusedStream.viewersCount}
-                onWatch={() => onWatchStream(focusedStream.id)}
-                showWatchButton={!focusedStream.isLocal}
-                fill
-              />
-            </div>
-          </div>
-        ) : (
-          /* Grid Mode: Modern Responsive Grid matching the reference image */
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 sm:gap-4 auto-rows-fr [&>*:only-child]:col-span-full">
+      {(cameraPublishError || (isCameraActive && !isCameraPublished)) && (
+        <div role="status" className="px-3 py-2 text-sm text-amber-200 bg-amber-950/40 flex flex-wrap items-center gap-2">
+          <span>{cameraPublishError || 'Enviando c\u00e2mera... Sua imagem ainda est\u00e1 vis\u00edvel s\u00f3 para voc\u00ea.'}</span>
+          {cameraPublishError && isCameraActive && <button type="button" disabled={isCameraLoading} onClick={onRetryCamera} className="underline px-2 py-2 disabled:opacity-50">Tentar enviar novamente</button>}
+        </div>
+      )}
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-2 sm:p-5"
+        style={{ containerType: 'size', paddingBottom: mobile ? undefined : '7rem' }}>
+        <div className={hasFocus ? 'grid h-full min-h-0' : singleTile ? 'grid h-full place-items-center' : 'grid gap-2 sm:gap-4 auto-rows-fr'}
+          style={{ gridTemplateColumns: hasFocus || mobile || singleTile ? 'minmax(0, 1fr)' : 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))' }}>
             {allStreamersList.length === 0 && members.length === 0 && (
               <div className="col-span-full min-h-[280px] flex flex-col items-center justify-center gap-3 text-center">
                 <Users className="w-10 h-10 text-[#6D6F78]" />
@@ -493,37 +579,62 @@ export const StageGrid: React.FC<StageGridProps> = ({
               </div>
             )}
 
-            {/* 1. Screen Shares (Transmissão de Tela) */}
-            {allStreamersList.map((streamer) => (
+            {tiles.map((tile) => {
+              if (tile.kind === 'screen') {
+                const streamer = allStreamersList.find((item) => item.id === tile.participantId)!;
+                return (
+              <div key={`stream-${streamer.id}`} role="group" aria-label={`Tela de ${streamer.displayName}`} style={singleTile ? { width: 'min(100%, 177.777cqh)' } : undefined} className={hasFocus ? expandedStream?.id === streamer.id ? 'h-full min-h-0' : 'hidden' : 'min-w-0 min-h-0'}>
               <VideoTile
-                key={streamer.id}
                 stream={streamer.stream}
+                fill={expandedStream?.id === streamer.id}
+                interactive={!focusedCamera && (!expandedStream || expandedStream.id === streamer.id)}
+                replacingWatch={Boolean(watchingParticipantId && watchingParticipantId !== streamer.id)}
+                expandButtonRef={(button) => {
+                  if (button) streamExpandButtonRefs.current.set(streamer.id, button);
+                  else streamExpandButtonRefs.current.delete(streamer.id);
+                }}
+                onCollapse={expandedStream?.id === streamer.id ? () => onToggleViewMode('grid') : undefined}
+                participantId={streamer.id}
+                viewers={streamViewers.get(streamer.id) || []}
+                isWatchLoading={streamer.id === watchingParticipantId && isWatchLoading}
+                watchError={streamer.id === watchingParticipantId ? watchError : null}
+                onStopWatch={onStopWatch}
+                onFirstVideoFrame={onFirstVideoFrame}
+                initialPreferences={streamPreferencesRef.current.get(streamer.id)}
+                onPreferencesChange={(preferences) => streamPreferencesRef.current.set(streamer.id, preferences)}
+                onRetry={!streamer.isLocal ? () => onRetryRemoteVideo?.(streamer.id, 'screen') : undefined}
                 title={`${streamer.displayName} - Transmissão de Tela`}
                 isLive
                 isSelf={streamer.isLocal}
                 viewersCount={streamer.viewersCount}
                 onWatch={() => onWatchStream(streamer.id)}
                 showWatchButton={!streamer.isLocal}
-                onExpand={!streamer.isLocal ? () => {
+                onExpand={streamer.stream && !expandedStream ? () => {
                   onSelectFocus(streamer.id);
                   onToggleViewMode('focus');
                 } : undefined}
               />
-            ))}
-
-            {/* Participant Cards (Avatar Tiles) */}
-            {participantCameras.map(({ id, member, isSelf, stream: activeCameraStream, loading: participantCameraLoading }, idx) => {
+              </div>
+                );
+              }
+              const idx = participantCameras.findIndex((camera) => camera.id === tile.participantId);
+              const { id, member, isSelf, cameraEnabled, stream: activeCameraStream, loading: participantCameraLoading } = participantCameras[idx];
               const theme = getThemeForParticipant(member.identity, idx);
 
               return (
                 <div
-                  key={id}
-                  style={{ backgroundColor: theme.bg }}
-                  className="relative aspect-video min-w-0 w-full rounded-2xl overflow-hidden shadow-lg flex flex-col items-center justify-center p-4 border border-black/10 transition-transform duration-150 hover:scale-[1.01]"
+                  key={`camera-${id}`}
+                  role="group"
+                  aria-label={cameraEnabled ? `Câmera de ${member.identity}` : `Participante ${member.identity}`}
+                  style={{ backgroundColor: theme.bg, width: singleTile ? 'min(100%, 177.777cqh)' : undefined }}
+                  className={`${hasFocus && focusedCamera?.id !== id ? 'hidden' : 'flex'} relative ${focusedCamera?.id === id ? 'h-full min-h-[180px]' : 'aspect-video'} min-w-0 w-full rounded-2xl overflow-hidden shadow-lg flex-col items-center justify-center p-4 border border-black/10`}
                 >
                   {!participantCameraLoading && activeCameraStream ? (
                     <CameraVideo
                       stream={activeCameraStream}
+                      expanded={focusedCamera?.id === id}
+                      visible={!hasFocus || focusedCamera?.id === id}
+                      onRetry={!isSelf ? () => onRetryRemoteVideo?.(id, 'camera') : undefined}
                       muted
                     />
                   ) : !participantCameraLoading ? (
@@ -539,13 +650,13 @@ export const StageGrid: React.FC<StageGridProps> = ({
                         else cameraExpandButtonRefs.current.delete(id);
                       }}
                       onClick={() => {
-                        setFocusedCameraId(id);
+                        setFocusedCameraId((current) => current === id ? null : id);
                       }}
                       title={`Ampliar câmera de ${member.identity}`}
                       aria-label={`Ampliar câmera de ${member.identity}`}
                       className="absolute right-3 top-3 z-20 min-h-11 min-w-11 flex items-center justify-center p-2 rounded-lg bg-black/55 hover:bg-black/75 text-white transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-white"
                     >
-                      <Maximize2 className="w-4 h-4" />
+                      {focusedCamera?.id === id ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
                     </button>
                   )}
 
@@ -561,13 +672,13 @@ export const StageGrid: React.FC<StageGridProps> = ({
                     <span className="inline-block max-w-full truncate px-2.5 py-1 rounded-md bg-black/45 backdrop-blur-sm text-white text-xs font-medium tracking-wide shadow-sm">
                       {member.identity}
                       {isSelf && <span className="opacity-80 ml-1">(você)</span>}
+                      {cameraEnabled && <span className="opacity-80 ml-1">· Câmera</span>}
                     </span>
                   </div>
                 </div>
               );
             })}
-          </div>
-        )}
+        </div>
       </div>
 
       {/* ── Floating Bottom Control Bar ───────────────────────────────── */}
@@ -578,7 +689,7 @@ export const StageGrid: React.FC<StageGridProps> = ({
       )}
       <div className={mobile
         ? 'shrink-0 w-full px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] z-30 bg-[#0A0A0A]'
-        : 'absolute bottom-4 inset-x-2 flex items-center justify-center pointer-events-none z-30'}>
+        : 'fixed bottom-4 inset-x-2 flex items-center justify-center pointer-events-none z-30'}>
         <div
           role="group"
           aria-label="Controles da chamada"
@@ -589,7 +700,7 @@ export const StageGrid: React.FC<StageGridProps> = ({
           <button
             onClick={onToggleCamera}
             type="button"
-            disabled={isCameraLoading || Boolean(cameraUnavailable && !isCameraActive)}
+            disabled={(isCameraLoading && !isCameraActive) || Boolean(cameraUnavailable && !isCameraActive)}
             aria-pressed={isCameraActive}
             aria-busy={isCameraLoading}
             aria-describedby={cameraUnavailable && !isCameraActive ? 'camera-unavailable' : undefined}
@@ -604,6 +715,14 @@ export const StageGrid: React.FC<StageGridProps> = ({
             <span className={mobile ? 'text-[10px]' : 'hidden lg:inline'}>{isCameraLoading ? 'Aguarde...' : isCameraActive ? 'Desligar câmera' : 'Ligar câmera'}</span>
           </button>
 
+          {mobile && isCameraActive && onRotateCamera && (
+            <button type="button" onClick={onRotateCamera} disabled={isCameraLoading}
+              aria-label="Alternar câmera frontal e traseira" title="Alternar câmera frontal e traseira"
+              className="flex flex-col items-center justify-center gap-1.5 min-h-12 min-w-12 px-2 py-2 rounded-xl text-white hover:bg-[#1F1F1F] disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-white">
+              <SwitchCamera className="w-4 h-4" />
+              <span className="text-[10px]">Virar</span>
+            </button>
+          )}
           {/* Screen Share Button */}
           {showScreenShare && <button
             type="button"

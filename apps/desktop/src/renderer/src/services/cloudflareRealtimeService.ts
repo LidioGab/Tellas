@@ -1,5 +1,6 @@
 import { VIDEO_QUALITY_PRESETS, type VideoQualityPreset } from '@stream-app/shared';
 import { applyVideoEncodingPolicy } from '../video/videoEncodingPolicy';
+import { MediaOperationQueue, MediaOperationCancelledError } from './mediaOperationQueue';
 
 export interface RemoteStreamInfo {
   participantId: string;
@@ -17,7 +18,8 @@ export interface CloudflareRealtimeCallbacks {
   onError: (error: Error) => void;
   onSubscriptionFailed?: (participantId: string, error: Error, cameraOnly?: boolean) => void;
   onParticipantDisconnected?: (participantId: string) => void;
-  onPublicationRecoveryFailed?: (error: Error) => void;
+  onCameraPublicationChanged?: (published: boolean) => void;
+  onPublicationRecoveryFailed?: (error: Error, sources?: { screen: boolean; camera: boolean }) => void;
 }
 
 interface SessionDescriptionPayload {
@@ -128,7 +130,13 @@ export class CloudflareRealtimeService {
   private sessionToken: string | null = null;
   private sessionId: string | null = null;
   private connectingPromise: Promise<void> | null = null;
-  private subscriptionPromise: Promise<void> | null = null;
+  private readonly mediaOperations = new MediaOperationQueue();
+  private readonly apiRequests = new Set<AbortController>();
+  private sessionGeneration = 0;
+  private recoveryScheduled = false;
+  private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private cameraPublishInFlight = false;
+  private desiredCameraTrack: MediaStreamTrack | null = null;
   private remoteStreams = new Map<string, MediaStream>();
   private remoteCameraStreams = new Map<string, MediaStream>();
   private remoteTrackSources = new Map<string, 'screen' | 'camera' | 'audio'>();
@@ -148,9 +156,37 @@ export class CloudflareRealtimeService {
   private recoveryPending = false;
   private currentVideoPreset: VideoQualityPreset = VIDEO_QUALITY_PRESETS['1080p30'];
   private publishedCameraTrack: MediaStreamTrack | null = null;
-  private cameraTrackOperation: Promise<void> = Promise.resolve();
   private sessionNeedsReplacement = false;
   private readonly backendUrl = getBackendUrl();
+
+  connect(): Promise<void> { return this.mediaOperations.run(() => this.connectNow()); }
+  publishStream(stream: MediaStream, preset?: VideoQualityPreset): Promise<void> {
+    return this.mediaOperations.run(() => this.publishStreamNow(stream, preset));
+  }
+  replacePublishedVideoTrack(track: MediaStreamTrack, preset?: VideoQualityPreset): Promise<MediaStreamTrack> {
+    return this.mediaOperations.run(() => this.replacePublishedVideoTrackNow(track, preset));
+  }
+  subscribeToParticipant(id: string, cameraOnly = false): Promise<void> {
+    return this.mediaOperations.run(() => this.subscribeToParticipantNow(id, cameraOnly));
+  }
+  refreshSubscription(id: string): Promise<void> {
+    return this.mediaOperations.run(() => this.refreshSubscriptionNow(id));
+  }
+  retryRemoteVideo(id: string, source: 'screen' | 'camera'): Promise<void> {
+    return this.mediaOperations.run(() => this.retryRemoteVideoNow(id, source));
+  }
+  unsubscribeFromParticipant(id: string, invalidate = true, reason: CleanupReason = 'viewer-close'): Promise<void> {
+    return this.mediaOperations.run(() => this.unsubscribeFromParticipantNow(id, invalidate, reason));
+  }
+  unsubscribeAll(): Promise<void> { return this.mediaOperations.run(() => this.unsubscribeAllNow()); }
+  unpublishAllTracks(): Promise<void> { return this.mediaOperations.run(() => this.unpublishAllTracksNow()); }
+
+  private async recover(): Promise<void> {
+    if (this.recoveryScheduled || this.intentionalClose) return;
+    this.recoveryScheduled = true;
+    try { await this.mediaOperations.run(() => this.recoverNow()); }
+    finally { this.recoveryScheduled = false; }
+  }
 
   get subscribedParticipantId(): string | null {
     return this.currentlySubscribedParticipantId;
@@ -158,6 +194,11 @@ export class CloudflareRealtimeService {
 
   get cameraOnlySubscription(): boolean {
     return this.currentSubscriptionCameraOnly;
+  }
+
+  hasRemoteCamera(participantId: string): boolean {
+    return this.currentlySubscribedParticipantId === participantId
+      && [...this.remoteTrackSources.values()].includes('camera');
   }
 
   setCallbacks(callbacks: CloudflareRealtimeCallbacks): void {
@@ -176,21 +217,36 @@ export class CloudflareRealtimeService {
 
   private async api<T>(path: string, body: unknown = {}): Promise<T> {
     if (!this.sessionToken) throw new Error('Sessão Tellas ausente.');
-    const serializedBody = JSON.stringify(body);
-    const response = await fetch(`${this.backendUrl}/api/realtime/${path}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${this.sessionToken}`,
-      },
-      body: serializedBody,
-    });
-    const payload = await response.json().catch(() => ({})) as T & ApiErrorPayload;
-    if (!response.ok) throw new RealtimeApiError(payload.error || `Falha no transporte Cloudflare (HTTP ${response.status}).`, response.status, payload.code);
-    return payload;
+    const generation = this.sessionGeneration;
+    const controller = new AbortController();
+    this.apiRequests.add(controller);
+    const timeout = setTimeout(() => controller.abort(), 15_000);
+    try {
+      const serializedBody = JSON.stringify(body);
+      const response = await fetch(`${this.backendUrl}/api/realtime/${path}`, {
+        signal: controller.signal,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.sessionToken}`,
+        },
+        body: serializedBody,
+      });
+      const payload = await response.json().catch((error) => {
+        if (controller.signal.aborted) throw error;
+        return {};
+      }) as T & ApiErrorPayload;
+      if (generation !== this.sessionGeneration) throw new MediaOperationCancelledError();
+      if (!response.ok) throw new RealtimeApiError(payload.error || `Falha no transporte Cloudflare (HTTP ${response.status}).`, response.status, payload.code);
+      return payload;
+    } finally {
+      clearTimeout(timeout);
+      this.apiRequests.delete(controller);
+    }
   }
 
-  async connect(): Promise<void> {
+  private async connectNow(): Promise<void> {
+    const generation = this.sessionGeneration;
     if (this.connected || this.connectingPromise) return this.connectingPromise || Promise.resolve();
     if (this.peerConnection || this.sessionId) await this.discardMediaSession('invalid-session');
     const startedAt = performance.now();
@@ -203,8 +259,9 @@ export class CloudflareRealtimeService {
     this.connectingPromise = (async () => {
       this.intentionalClose = false;
       const result = await this.api<{ sessionId: string; sessionDescription?: SessionDescriptionPayload }>('session', {
-        forceNew: this.sessionNeedsReplacement,
+        forceNew: true,
       });
+      if (generation !== this.sessionGeneration) throw new MediaOperationCancelledError();
       this.sessionId = result.sessionId;
       this.sessionNeedsReplacement = false;
       this.createPeerConnection();
@@ -221,20 +278,34 @@ export class CloudflareRealtimeService {
     if (DEV) console.log('[CLOUDFLARE][PC_CREATED]', { sessionId: this.sessionId, participantId: this.participantId, roomId: this.roomId, iceServerCount: 1 });
     let previousConnection = peerConnection.connectionState;
     peerConnection.onconnectionstatechange = () => {
+      if (peerConnection !== this.peerConnection) return;
       if (DEV && previousConnection !== peerConnection.connectionState) console.log('[CLOUDFLARE][PC_CONNECTION_STATE]', { previous: previousConnection, current: peerConnection.connectionState, sessionId: this.sessionId });
       previousConnection = peerConnection.connectionState;
       this.callbacks?.onConnectionStateChanged(peerConnection.connectionState);
+      if (peerConnection.connectionState === 'connected') {
+        if (this.disconnectTimer) clearTimeout(this.disconnectTimer);
+        this.disconnectTimer = null;
+        return;
+      }
       if (!this.intentionalClose && (peerConnection.connectionState === 'failed' || peerConnection.connectionState === 'disconnected')) {
         if (DEV) console.log('[CLOUDFLARE][RECONNECT_TRIGGERED]', { participantId: this.participantId, roomId: this.roomId, previousSessionId: this.sessionId, reason: peerConnection.connectionState, wasPublishing: Boolean(this.localStream), watchingParticipantId: this.currentlySubscribedParticipantId });
-        if (this.publishInFlight || (this.localStream && !this.publicationConfirmed)) {
+        if (this.publishInFlight || this.cameraPublishInFlight || (this.localStream && !this.publicationConfirmed)) {
           this.recoveryPending = true;
           if (DEV) console.log('[CLOUDFLARE][RECONNECT_DEFERRED]', { publishInFlight: this.publishInFlight, publicationConfirmed: this.publicationConfirmed });
           return;
         }
-        void this.recover().catch((error) => this.callbacks?.onError(error instanceof Error ? error : new Error(String(error))));
+        if (this.disconnectTimer) clearTimeout(this.disconnectTimer);
+        const recoverIfNeeded = () => {
+          this.disconnectTimer = null;
+          if (peerConnection !== this.peerConnection || this.intentionalClose || peerConnection.connectionState === 'connected') return;
+          void this.recover().catch((error) => this.callbacks?.onError(error instanceof Error ? error : new Error(String(error))));
+        };
+        if (peerConnection.connectionState === 'failed') recoverIfNeeded();
+        else this.disconnectTimer = setTimeout(recoverIfNeeded, 3_000);
       }
     };
     peerConnection.ontrack = (event) => {
+      if (peerConnection !== this.peerConnection) { event.track.stop(); return; }
       const target = this.currentlySubscribedParticipantId;
       if (!target || (event.track.kind !== 'video' && event.track.kind !== 'audio')) {
         event.track.stop();
@@ -246,6 +317,7 @@ export class CloudflareRealtimeService {
         : requestedSource === 'camera' ? 'camera' : 'screen';
       const streamMap = source === 'camera' ? this.remoteCameraStreams : this.remoteStreams;
       const previousStream = streamMap.get(target);
+      if (previousStream?.getTracks().some((track) => track.id === event.track.id)) return;
       const stream = new MediaStream(previousStream?.getTracks() || []);
       if (!stream.getTracks().some((track) => track.id === event.track.id)) stream.addTrack(event.track);
       streamMap.set(target, stream);
@@ -256,7 +328,8 @@ export class CloudflareRealtimeService {
     this.peerConnection = peerConnection;
   }
 
-  async publishStream(stream: MediaStream, preset?: VideoQualityPreset): Promise<void> {
+  private async publishStreamNow(stream: MediaStream, preset?: VideoQualityPreset): Promise<void> {
+    const generation = this.sessionGeneration;
     if (!this.recovering) this.publicationConfirmed = false;
     this.publishInFlight = true;
     const preservedCameraTrack = this.publishedCameraTrack;
@@ -274,7 +347,7 @@ export class CloudflareRealtimeService {
         });
         await this.discardMediaSession('viewer-to-publisher');
       }
-      await this.connect();
+      await this.connectNow();
       if (!this.peerConnection) throw new Error('PeerConnection Cloudflare indisponível.');
       const videoTracks = stream.getVideoTracks();
       const audioTracks = stream.getAudioTracks();
@@ -302,10 +375,11 @@ export class CloudflareRealtimeService {
       });
       await this.peerConnection.setRemoteDescription(result.sessionDescription);
       await waitForPeerConnectionConnected(this.peerConnection);
+      if (generation !== this.sessionGeneration) throw new MediaOperationCancelledError();
       this.localStream = stream;
       if (preservedCameraTrack?.readyState === 'live') {
         try {
-          await this.setCameraTrack(preservedCameraTrack);
+          await this.setCameraTrackNow(preservedCameraTrack);
         } catch (error) {
           console.error('[CLOUDFLARE][CAMERA_REPUBLISH_AFTER_SCREEN_START_FAILED]', error);
         }
@@ -333,17 +407,56 @@ export class CloudflareRealtimeService {
   }
 
   setCameraTrack(track: MediaStreamTrack | null): Promise<void> {
-    const operation = this.cameraTrackOperation.catch(() => undefined).then(() => (
-      track ? this.publishCameraTrack(track) : this.unpublishCameraTrack()
-    ));
-    this.cameraTrackOperation = operation;
-    return operation;
+    const previousTracks = [this.desiredCameraTrack, this.publishedCameraTrack];
+    this.desiredCameraTrack = track;
+    if (!track) {
+      // Release capture immediately, even if signaling is queued or offline.
+      const screenTracks = new Set(this.localStream?.getTracks() || []);
+      const cameraSenders = this.peerConnection?.getSenders().filter((sender) =>
+        sender.track?.kind === 'video' && !screenTracks.has(sender.track)) || [];
+      const cameraTracks = new Set([...previousTracks, ...cameraSenders.map((sender) => sender.track)]);
+      cameraTracks.forEach((cameraTrack) => cameraTrack?.stop());
+      for (const sender of cameraSenders) {
+        void sender.replaceTrack(null).catch((error) => {
+          this.callbacks?.onError(error instanceof Error ? error : new Error(String(error)));
+        });
+      }
+      this.callbacks?.onCameraPublicationChanged?.(false);
+    }
+    return this.mediaOperations.run(async () => {
+      if (track !== this.desiredCameraTrack) return;
+      return this.setCameraTrackNow(track);
+    });
   }
 
-  private async publishCameraTrack(track: MediaStreamTrack): Promise<void> {
+  private async setCameraTrackNow(track: MediaStreamTrack | null): Promise<void> {
+    this.cameraPublishInFlight = Boolean(track);
+    try { await (track ? this.publishCameraTrack(track) : this.unpublishCameraTrack()); }
+    finally {
+      this.cameraPublishInFlight = false;
+      if (this.recoveryPending && !this.recovering && !this.intentionalClose) {
+        this.recoveryPending = false;
+        const state = this.peerConnection?.connectionState;
+        if (state === 'failed' || state === 'disconnected') void this.recover().catch((error) => this.callbacks?.onError(error instanceof Error ? error : new Error(String(error))));
+      }
+    }
+  }
+
+  private async publishCameraTrack(track: MediaStreamTrack, allowExistingCleanup = true): Promise<void> {
+    if (track.readyState !== 'live') throw new Error('A câmera foi encerrada antes de iniciar a transmissão.');
     if (this.publishedCameraTrack?.id === track.id) return;
-    if (track.readyState !== 'live') return;
-    if (!this.peerConnection) await this.connect();
+    if (this.publishedCameraTrack && this.peerConnection) {
+      const previousTrack = this.publishedCameraTrack;
+      const sender = this.peerConnection.getSenders().find((item) => item.track === previousTrack);
+      if (sender) {
+        await sender.replaceTrack(track);
+        this.publishedCameraTrack = track;
+        this.callbacks?.onCameraPublicationChanged?.(track.readyState === 'live');
+        return;
+      }
+    }
+    if (this.publishedCameraTrack) await this.unpublishCameraTrack();
+    if (!this.peerConnection) await this.connectNow();
     if (!this.peerConnection) throw new Error('Sessão de mídia da câmera indisponível.');
     const peerConnection = this.peerConnection;
     const sender = peerConnection.addTrack(track, new MediaStream([track]));
@@ -359,19 +472,33 @@ export class CloudflareRealtimeService {
         mid,
       });
       await peerConnection.setRemoteDescription(result.sessionDescription);
+      if (peerConnection !== this.peerConnection) throw new MediaOperationCancelledError();
+      await waitForPeerConnectionConnected(peerConnection);
+      if (track.readyState !== 'live' || (this.desiredCameraTrack && this.desiredCameraTrack !== track)) {
+        this.publishedCameraTrack = track;
+        await this.unpublishCameraTrack();
+        return;
+      }
+      await this.api('camera-ready', { mid });
       this.publishedCameraTrack = track;
+      this.callbacks?.onCameraPublicationChanged?.(track.readyState === 'live');
+      if (track.readyState !== 'live') await this.unpublishCameraTrack();
     } catch (error) {
-      if (error instanceof RealtimeApiError && error.code === 'CAMERA_ALREADY_PUBLISHED') {
-        const existingCameraSender = peerConnection.getSenders().find((item) => {
-          if (item.track?.kind !== 'video' || !item.track) return false;
-          return !this.localStream?.getTracks().some((localTrack) => localTrack.id === item.track?.id);
-        });
+      if (error instanceof RealtimeApiError && error.code === 'CAMERA_ALREADY_PUBLISHED' && allowExistingCleanup) {
         peerConnection.removeTrack(sender);
         if (peerConnection.signalingState === 'have-local-offer') {
           await peerConnection.setLocalDescription({ type: 'rollback' }).catch(() => undefined);
         }
-        if (existingCameraSender?.track) this.publishedCameraTrack = existingCameraSender.track;
-        return;
+        const stale = await this.api<{ sessionDescription?: SessionDescriptionPayload }>('unpublish-camera');
+        await this.applyRemoteOffer(stale.sessionDescription);
+        for (const oldSender of peerConnection.getSenders()) {
+          if (oldSender.track?.kind === 'video'
+            && !this.localStream?.getTracks().some((localTrack) => localTrack.id === oldSender.track?.id)) {
+            peerConnection.removeTrack(oldSender);
+          }
+        }
+        this.publishedCameraTrack = null;
+        return this.publishCameraTrack(track, false);
       }
       peerConnection.removeTrack(sender);
       if (peerConnection.signalingState === 'have-local-offer') {
@@ -384,14 +511,17 @@ export class CloudflareRealtimeService {
   private async unpublishCameraTrack(): Promise<void> {
     const track = this.publishedCameraTrack;
     if (!track) return;
-    const result = await this.api<{ sessionDescription?: SessionDescriptionPayload }>('unpublish-camera');
-    if (result.sessionDescription) await this.applyRemoteOffer(result.sessionDescription);
     const sender = this.peerConnection?.getSenders().find((item) => item.track?.id === track.id);
-    if (sender) this.peerConnection?.removeTrack(sender);
-    this.publishedCameraTrack = null;
+    try {
+      const result = await this.api<{ sessionDescription?: SessionDescriptionPayload }>('unpublish-camera');
+      if (result.sessionDescription) await this.applyRemoteOffer(result.sessionDescription);
+    } finally {
+      if (sender) this.peerConnection?.removeTrack(sender);
+      this.publishedCameraTrack = null;
+    }
   }
 
-  async replacePublishedVideoTrack(newTrack: MediaStreamTrack, preset?: VideoQualityPreset): Promise<MediaStreamTrack> {
+  private async replacePublishedVideoTrackNow(newTrack: MediaStreamTrack, preset?: VideoQualityPreset): Promise<MediaStreamTrack> {
     if (!this.peerConnection || !this.localStream) {
       throw new Error('Publicação Cloudflare ativa não encontrada.');
     }
@@ -413,29 +543,72 @@ export class CloudflareRealtimeService {
     return currentTrack;
   }
 
-  async subscribeToParticipant(participantId: string, cameraOnly = false): Promise<void> {
-    const currentSubscription = this.subscriptionPromise;
-    if (currentSubscription) await currentSubscription.catch(() => undefined);
-    if (this.currentlySubscribedParticipantId === participantId
-      && this.currentSubscriptionCameraOnly === cameraOnly) return;
-    if (this.currentlySubscribedParticipantId) {
-      await this.unsubscribeFromParticipant(this.currentlySubscribedParticipantId, false, 'switch-target');
+  private async subscribeToParticipantNow(participantId: string, cameraOnly = false): Promise<void> {
+    if (this.currentlySubscribedParticipantId === participantId) {
+      if (this.currentSubscriptionCameraOnly === cameraOnly) return;
+      await this.syncSubscriptionModeNow(participantId, cameraOnly);
+      return;
     }
-    const operation = this.subscribeOnce(participantId, true, 0, cameraOnly);
-    const wrapped = operation.finally(() => {
-      if (this.subscriptionPromise === wrapped) this.subscriptionPromise = null;
-    });
-    this.subscriptionPromise = wrapped;
-    return wrapped;
+    if (this.currentlySubscribedParticipantId) {
+      await this.unsubscribeFromParticipantNow(this.currentlySubscribedParticipantId, false, 'switch-target');
+    }
+    await this.subscribeOnce(participantId, true, 0, cameraOnly);
   }
 
-  async refreshSubscription(participantId: string): Promise<void> {
-    const currentSubscription = this.subscriptionPromise;
-    if (currentSubscription) await currentSubscription.catch(() => undefined);
+  private async refreshSubscriptionNow(participantId: string): Promise<void> {
     if (this.currentlySubscribedParticipantId !== participantId) return;
-    const cameraOnly = this.currentSubscriptionCameraOnly;
-    await this.unsubscribeFromParticipant(participantId);
-    await this.subscribeToParticipant(participantId, cameraOnly);
+    await this.syncSubscriptionModeNow(participantId, this.currentSubscriptionCameraOnly);
+  }
+
+  private async syncSubscriptionModeNow(participantId: string, cameraOnly: boolean): Promise<void> {
+    const previousMode = this.currentSubscriptionCameraOnly;
+    try {
+      for (const phase of ['close', 'subscribe'] as const) {
+        const result = await this.api<{
+          sessionDescription?: SessionDescriptionPayload;
+          remoteMids: string[];
+          remoteTrackSources: Record<string, 'screen' | 'camera' | 'audio'>;
+        }>('subscription-mode', { targetParticipantId: participantId, cameraOnly, phase });
+        const keptMids = new Set(result.remoteMids);
+        const affected = new Set<'screen' | 'camera'>();
+        for (const transceiver of this.peerConnection?.getTransceivers() || []) {
+          const mid = transceiver.mid;
+          if (!mid || !this.remoteTrackSources.has(mid) || keptMids.has(mid)) continue;
+          const source = this.remoteTrackSources.get(mid) === 'camera' ? 'camera' : 'screen';
+          const streams = source === 'camera' ? this.remoteCameraStreams : this.remoteStreams;
+          const stream = streams.get(participantId);
+          const track = transceiver.receiver.track;
+          if (stream?.getTracks().some((item) => item.id === track.id)) {
+            track.onended = null;
+            track.stop();
+            stream.removeTrack(track);
+            affected.add(source);
+          }
+        }
+        for (const source of affected) {
+          const streams = source === 'camera' ? this.remoteCameraStreams : this.remoteStreams;
+          const stream = streams.get(participantId);
+          if (!stream || !stream.getTracks().length) {
+            streams.delete(participantId);
+            this.callbacks?.onRemoteTrackUnsubscribed(participantId, source);
+          }
+        }
+        this.remoteMids = result.remoteMids;
+        this.remoteTrackSources = new Map(Object.entries(result.remoteTrackSources));
+        // Incoming screen tracks must be classified as screen during the upgrade.
+        this.currentSubscriptionCameraOnly = cameraOnly;
+        await this.applyRemoteOffer(result.sessionDescription);
+      }
+      this.watchRemoteVideoStartup(participantId, this.subscriptionGeneration);
+    } catch (error) {
+      this.currentSubscriptionCameraOnly = previousMode;
+      if (error instanceof RealtimeApiError && error.code === 'SUBSCRIPTION_CHANGED') {
+        await this.unsubscribeFromParticipantNow(participantId);
+        await this.subscribeOnce(participantId, true, 0, cameraOnly);
+        return;
+      }
+      throw error;
+    }
   }
 
   private async applyRemoteOffer(sessionDescription?: SessionDescriptionPayload): Promise<void> {
@@ -454,10 +627,10 @@ export class CloudflareRealtimeService {
     const previous = this.currentlySubscribedParticipantId;
     if (previous && previous !== participantId) {
       if (DEV) console.log('[CLOUDFLARE][SWITCH_TARGET]', { previousParticipantId: previous, nextParticipantId: participantId, generation: this.subscriptionGeneration + 1 });
-      await this.unsubscribeFromParticipant(previous, false, 'switch-target');
+      await this.unsubscribeFromParticipantNow(previous, false, 'switch-target');
       if (DEV) console.log('[CLOUDFLARE][SWITCH_OLD_TARGET_CLOSED]', { previousParticipantId: previous });
     }
-    await this.connect();
+    await this.connectNow();
     if (!this.peerConnection) throw new Error('PeerConnection Cloudflare indisponível.');
     const generation = ++this.subscriptionGeneration;
     this.currentlySubscribedParticipantId = participantId;
@@ -480,15 +653,7 @@ export class CloudflareRealtimeService {
       this.remoteMids = result.remoteMids || [];
       this.remoteTrackSources = new Map(Object.entries(result.remoteTrackSources || {}));
       await this.applyRemoteOffer(result.sessionDescription);
-      this.clearSubscriptionTimeout();
-      this.subscriptionTimeout = setTimeout(() => {
-        void this.getInboundMediaStats().then((stats) => {
-          if (generation !== this.subscriptionGeneration || stats.videoFramesDecoded > 0) return;
-          const error = new Error('O vídeo da transmissão não começou a chegar. Tente assistir novamente.');
-          void this.unsubscribeFromParticipant(participantId, true, 'timeout')
-            .finally(() => this.callbacks?.onSubscriptionFailed?.(participantId, error, cameraOnly));
-        }).catch((error) => this.callbacks?.onError(error instanceof Error ? error : new Error(String(error))));
-      }, 5_000);
+      this.watchRemoteVideoStartup(participantId, generation);
     } catch (error) {
       const transientTargetError = error instanceof RealtimeApiError
         && ['TARGET_STREAM_RECOVERING', 'CLOUDFLARE_SDP_MISSING', 'empty_track_error'].includes(error.code || '');
@@ -511,11 +676,81 @@ export class CloudflareRealtimeService {
     }
   }
 
-  async unsubscribeFromParticipant(participantId: string, invalidate = true, reason: CleanupReason = 'viewer-close'): Promise<void> {
-    if (invalidate) this.subscriptionGeneration++;
-    if (DEV) console.log('[CLOUDFLARE][UNSUBSCRIBE_REQUEST]', { participantId, sessionId: this.sessionId, generation: this.subscriptionGeneration, reason });
+  private async remoteVideoHasFrames(source: 'screen' | 'camera'): Promise<boolean> {
+    const receivers = this.peerConnection?.getTransceivers().filter((transceiver) =>
+      transceiver.mid && this.remoteTrackSources.get(transceiver.mid) === source
+      && transceiver.receiver.track.kind === 'video' && transceiver.receiver.track.readyState === 'live') || [];
+    for (const transceiver of receivers) {
+      const stats = await transceiver.receiver.getStats();
+      let hasFrames = false;
+      stats.forEach((stat) => {
+        if (stat.type !== 'inbound-rtp' || stat.isRemote) return;
+        if (stat.trackIdentifier && stat.trackIdentifier !== transceiver.receiver.track.id) return;
+        if (stat.mid !== undefined && stat.mid !== transceiver.mid) return;
+        if (typeof stat.framesDecoded === 'number' && stat.framesDecoded > 0) hasFrames = true;
+      });
+      if (hasFrames) return true;
+    }
+    return false;
+  }
+
+  private watchRemoteVideoStartup(participantId: string, generation: number, attempted = new Set<string>()): void {
     this.clearSubscriptionTimeout();
-    if (participantId === this.currentlySubscribedParticipantId) {
+    this.subscriptionTimeout = setTimeout(() => {
+      void this.mediaOperations.run(async () => {
+        if (generation !== this.subscriptionGeneration || participantId !== this.currentlySubscribedParticipantId) return;
+        const sources = new Set([...this.remoteTrackSources.values()].filter((source): source is 'screen' | 'camera' => source !== 'audio'));
+        let recovered = false;
+        for (const source of sources) {
+          const hasFrames = await this.remoteVideoHasFrames(source);
+          if (generation !== this.subscriptionGeneration || participantId !== this.currentlySubscribedParticipantId) return;
+          if (hasFrames) continue;
+          if (attempted.has(source)) {
+            this.callbacks?.onSubscriptionFailed?.(participantId, new Error(`O vídeo de ${source === 'camera' ? 'câmera' : 'tela'} não começou a chegar. Tente novamente.`), source === 'camera');
+            continue;
+          }
+          attempted.add(source);
+          try {
+            await this.retryRemoteVideoNow(participantId, source);
+            recovered = true;
+          } catch (error) {
+            this.callbacks?.onSubscriptionFailed?.(participantId, error instanceof Error ? error : new Error(String(error)), source === 'camera');
+          }
+        }
+        if (recovered && generation === this.subscriptionGeneration) this.watchRemoteVideoStartup(participantId, generation, attempted);
+      }).catch((error) => {
+        if (!(error instanceof MediaOperationCancelledError)) this.callbacks?.onError(error instanceof Error ? error : new Error(String(error)));
+      });
+    }, 8_000);
+  }
+
+  private async retryRemoteVideoNow(participantId: string, source: 'screen' | 'camera'): Promise<void> {
+    if (participantId !== this.currentlySubscribedParticipantId) return;
+    for (const phase of ['close', 'subscribe'] as const) {
+      const result = await this.api<{
+        sessionDescription?: SessionDescriptionPayload;
+        remoteMids: string[];
+        remoteTrackSources: Record<string, 'screen' | 'camera' | 'audio'>;
+      }>('refresh-video', { targetParticipantId: participantId, source, phase });
+      if (phase === 'close') {
+        const streams = source === 'camera' ? this.remoteCameraStreams : this.remoteStreams;
+        const stream = streams.get(participantId);
+        stream?.getVideoTracks().forEach((track) => { track.onended = null; track.stop(); stream.removeTrack(track); });
+        // Keep the other source and any screen audio alive.
+        if (stream && stream.getTracks().length === 0) streams.delete(participantId);
+      }
+      this.remoteMids = result.remoteMids;
+      this.remoteTrackSources = new Map(Object.entries(result.remoteTrackSources));
+      await this.applyRemoteOffer(result.sessionDescription);
+    }
+  }
+
+  private async unsubscribeFromParticipantNow(participantId: string, invalidate = true, reason: CleanupReason = 'viewer-close'): Promise<void> {
+    const isCurrent = participantId === this.currentlySubscribedParticipantId;
+    if (invalidate && isCurrent) this.subscriptionGeneration++;
+    if (DEV) console.log('[CLOUDFLARE][UNSUBSCRIBE_REQUEST]', { participantId, sessionId: this.sessionId, generation: this.subscriptionGeneration, reason });
+    if (isCurrent) {
+      this.clearSubscriptionTimeout();
       const result = await this.api<{ sessionDescription?: SessionDescriptionPayload }>('unsubscribe').catch((error) => {
         if (DEV) console.warn('[CLOUDFLARE][UNSUBSCRIBE_FAILED]', error);
         return null;
@@ -530,17 +765,19 @@ export class CloudflareRealtimeService {
     cameraStream?.getTracks().forEach((track) => track.stop());
     this.remoteStreams.delete(participantId);
     this.remoteCameraStreams.delete(participantId);
-    this.remoteTrackSources.clear();
-    this.remoteMids = [];
-    if (this.currentlySubscribedParticipantId === participantId) this.currentlySubscribedParticipantId = null;
+    if (isCurrent) {
+      this.remoteTrackSources.clear();
+      this.remoteMids = [];
+      this.currentlySubscribedParticipantId = null;
+    }
     if (this.currentlySubscribedParticipantId === null) this.currentSubscriptionCameraOnly = false;
     this.callbacks?.onRemoteTrackUnsubscribed(participantId);
     if (DEV) console.log('[CLOUDFLARE][REMOTE_MEDIA_CLEARED]', { participantId, removedVideoTracks, removedAudioTracks, reason });
   }
 
-  async unsubscribeAll(): Promise<void> {
+  private async unsubscribeAllNow(): Promise<void> {
     const target = this.currentlySubscribedParticipantId;
-    if (target) await this.unsubscribeFromParticipant(target);
+    if (target) await this.unsubscribeFromParticipantNow(target);
     else {
       for (const stream of this.remoteStreams.values()) stream.getTracks().forEach((track) => track.stop());
       for (const stream of this.remoteCameraStreams.values()) stream.getTracks().forEach((track) => track.stop());
@@ -550,7 +787,7 @@ export class CloudflareRealtimeService {
     }
   }
 
-  async unpublishAllTracks(): Promise<void> {
+  private async unpublishAllTracksNow(): Promise<void> {
     if (!this.localStream) {
       this.publicationConfirmed = false;
       this.recoveryPending = false;
@@ -567,13 +804,18 @@ export class CloudflareRealtimeService {
       }
     }
     this.localStream = null;
-    this.publishedCameraTrack = null;
     this.publicationConfirmed = false;
     this.recoveryPending = false;
     if (DEV) console.log('[CLOUDFLARE][STOP_PUBLISH_COMPLETE]', { participantId: this.participantId, stillWatchingParticipantId: this.currentlySubscribedParticipantId });
   }
 
   async disconnect(): Promise<void> {
+    if (this.disconnectTimer) clearTimeout(this.disconnectTimer);
+    this.disconnectTimer = null;
+    this.desiredCameraTrack = null;
+    this.sessionGeneration++;
+    this.mediaOperations.invalidate();
+    this.apiRequests.forEach((controller) => controller.abort());
     this.intentionalClose = true;
     this.subscriptionGeneration++;
     this.clearSubscriptionTimeout();
@@ -586,27 +828,35 @@ export class CloudflareRealtimeService {
     this.peerConnection = null;
     this.sessionId = null;
     this.currentlySubscribedParticipantId = null;
+    this.currentSubscriptionCameraOnly = false;
     this.remoteMids = [];
     this.localStream = null;
     this.publishedCameraTrack = null;
     this.publicationConfirmed = false;
     this.recoveryPending = false;
     this.callbacks?.onConnectionStateChanged('closed');
-    await this.api('disconnect').catch(() => undefined);
+    const cleanup = this.api('disconnect').catch(() => undefined);
+    await this.mediaOperations.run(async () => { await cleanup; });
   }
 
-  private async recover(): Promise<void> {
+  private async recoverNow(): Promise<void> {
     if (this.recovering || this.intentionalClose) return;
+    if (this.disconnectTimer) clearTimeout(this.disconnectTimer);
+    this.disconnectTimer = null;
     this.recovering = true;
+    const generation = this.sessionGeneration;
     const localStream = this.localStream;
-    const cameraTrack = this.publishedCameraTrack;
+    const cameraTrack = this.desiredCameraTrack?.readyState === 'live' ? this.desiredCameraTrack : this.publishedCameraTrack;
+    if (cameraTrack) this.callbacks?.onCameraPublicationChanged?.(false);
     const target = this.currentlySubscribedParticipantId;
+    const cameraOnly = this.currentSubscriptionCameraOnly;
     const oldSessionId = this.sessionId;
     const attempt = ++this.reconnectAttempt;
     if (DEV) console.log('[CLOUDFLARE][RECONNECT_ATTEMPT]', { attempt, delayMs: 0, generation: this.subscriptionGeneration });
     try {
       this.intentionalClose = true;
       await this.api('disconnect').catch(() => undefined);
+      if (generation !== this.sessionGeneration) throw new MediaOperationCancelledError();
       this.peerConnection?.close();
       this.peerConnection = null;
       this.sessionId = null;
@@ -615,22 +865,26 @@ export class CloudflareRealtimeService {
       this.remoteCameraStreams.clear();
       this.remoteTrackSources.clear();
       this.publishedCameraTrack = null;
+      this.localStream = null;
       this.intentionalClose = false;
-      await this.connect();
+      await this.connectNow();
       if (DEV) console.log('[CLOUDFLARE][RECONNECT_SESSION_CREATED]', { oldSessionId, newSessionId: this.sessionId });
       if (localStream) {
         await this.api('restore-publication', { announce: false });
         if (DEV) console.log('[CLOUDFLARE][RECONNECT_REPUBLISH]', { video: localStream.getVideoTracks().length > 0, audio: localStream.getAudioTracks().length > 0 });
-        await this.publishStream(localStream);
+        await this.publishStreamNow(localStream);
       }
-      if (cameraTrack?.readyState === 'live') await this.setCameraTrack(cameraTrack);
+      if (cameraTrack?.readyState === 'live') await this.setCameraTrackNow(cameraTrack);
       if (localStream) await this.api('announce-recovered-publication');
-      if (target) { if (DEV) console.log('[CLOUDFLARE][RECONNECT_RESUBSCRIBE]', { targetParticipantId: target }); await this.subscribeToParticipant(target); }
+      if (target) {
+        await this.subscribeToParticipantNow(target, cameraOnly).catch((error) => this.callbacks?.onError(error instanceof Error ? error : new Error(String(error))));
+      }
       else if (DEV) console.log('[CLOUDFLARE][RECONNECT_IDLE]', { remoteTracksRequested: 0 });
       this.recoveryPending = false;
       if (DEV) console.log('[CLOUDFLARE][RECONNECT_COMPLETE]', { isPublishing: Boolean(this.localStream), watchingParticipantId: this.currentlySubscribedParticipantId });
     } catch (error) {
-      if (localStream) {
+      if (generation !== this.sessionGeneration) throw error;
+      if (localStream || cameraTrack) {
         await this.api('abandon-publication').catch(() => undefined);
         this.peerConnection?.close();
         this.peerConnection = null;
@@ -639,7 +893,7 @@ export class CloudflareRealtimeService {
         this.publishedCameraTrack = null;
         this.publicationConfirmed = false;
         this.recoveryPending = false;
-        this.callbacks?.onPublicationRecoveryFailed?.(error instanceof Error ? error : new Error(String(error)));
+        this.callbacks?.onPublicationRecoveryFailed?.(error instanceof Error ? error : new Error(String(error)), { screen: Boolean(localStream), camera: Boolean(cameraTrack) });
       }
       throw error;
     } finally {
@@ -648,8 +902,12 @@ export class CloudflareRealtimeService {
   }
 
   private async discardMediaSession(reason: string): Promise<void> {
+    if (this.disconnectTimer) clearTimeout(this.disconnectTimer);
+    this.disconnectTimer = null;
+    const generation = this.sessionGeneration;
     if (DEV) console.log('[CLOUDFLARE][SESSION_INVALIDATED]', { participantId: this.participantId, roomId: this.roomId, sessionId: this.sessionId, reason, connectionState: this.peerConnection?.connectionState, signalingState: this.peerConnection?.signalingState });
     await this.api('disconnect').catch(() => undefined);
+    if (generation !== this.sessionGeneration) throw new MediaOperationCancelledError();
     this.peerConnection?.close();
     this.peerConnection = null;
     this.sessionId = null;

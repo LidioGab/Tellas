@@ -13,13 +13,13 @@ export const ViewerPresence: React.FC<ViewerPresenceProps> = ({ viewers, compact
 
   return (
     <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-[#B2B8C3]" title={`Assistindo: ${names}`}>
-      <div className="flex -space-x-1">
+      {!compact && <div className="flex -space-x-1">
         {viewers.slice(0, 3).map((viewer) => (
           <span key={viewer.participantId} className="flex h-5 w-5 items-center justify-center rounded-full border border-[#101217] bg-[#2A303A] text-[9px] font-semibold uppercase text-[#EDEFF3]">
             {viewer.identity.charAt(0) || '?'}
           </span>
         ))}
-      </div>
+      </div>}
       <span className="flex shrink-0 items-center gap-1">
         <Eye className="h-3 w-3" />
         {compact ? viewers.length : `${viewers.length} assistindo`}
