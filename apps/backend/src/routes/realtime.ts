@@ -7,6 +7,7 @@ import {
   CloudflareRealtimeError,
   type CloudflareRealtimeApi,
   type CloudflareSessionDescription,
+  type CloudflareTracksResponse,
 } from '../media/cloudflareRealtimeClient';
 import { cloudflareSessionRegistry } from '../media/cloudflareSessionRegistry';
 import { logInstanceEvent } from '../observability/instance';
@@ -278,20 +279,13 @@ export function registerRealtimeRoutes(app: FastifyInstance, client: CloudflareR
     if (!auth.session.canPublish) {
       return reply.status(403).send({ error: 'Publicação da câmera não autorizada.', code: 'PUBLISH_FORBIDDEN' });
     }
-    const previousCamera = cloudflareSessionRegistry.getCamera(auth.session.participantId);
-    if (previousCamera) {
-      await runSessionOperation(previousCamera.cloudflareSessionId, () => client.closeTracks(previousCamera.cloudflareSessionId, [previousCamera.mid])).catch((error) => {
-        devLog('STALE_CAMERA_CLEANUP_FAILED', {
-          participantId: auth.session.participantId,
-          sessionId: previousCamera.cloudflareSessionId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-      cloudflareSessionRegistry.removeCamera(auth.session.participantId);
-      notifyCameraTrackChanged(auth.session.roomId, auth.session.participantId, false);
-    }
     if (!isSessionDescription(request.body?.sessionDescription) || typeof request.body.mid !== 'string' || !request.body.mid) {
       return reply.status(400).send({ error: 'Oferta ou MID da câmera inválido.', code: 'INVALID_CAMERA_TRACK' });
+    }
+
+    // A failed or duplicated request must never tear down a healthy camera.
+    if (cloudflareSessionRegistry.getCamera(auth.session.participantId)) {
+      return reply.status(409).send({ error: 'J? existe uma c?mera publicada.', code: 'CAMERA_ALREADY_PUBLISHED' });
     }
 
     const trackId = crypto.randomUUID();
@@ -308,15 +302,30 @@ export function registerRealtimeRoutes(app: FastifyInstance, client: CloudflareR
         roomId: auth.session.roomId,
         cloudflareSessionId: mediaSession.cloudflareSessionId,
         trackId,
+        ready: false,
         mid: request.body.mid,
       });
-      notifyCameraTrackChanged(auth.session.roomId, auth.session.participantId, true);
       devLog('CAMERA_TRACK_PUBLISHED', { participantId: auth.session.participantId, roomId: auth.session.roomId, trackId, mid: request.body.mid });
       return reply.send({ sessionDescription: result.sessionDescription });
     } catch (error) {
       request.log.error({ err: error }, 'Cloudflare camera publish failed');
       return sendCloudflareError(reply, error);
     }
+  });
+
+  app.post<{ Body: { mid?: string } }>('/api/realtime/camera-ready', async (request, reply) => {
+    const auth = await authenticate(request, reply);
+    if (!auth) return;
+    const session = ownedSession(auth.session.participantId, auth.session.roomId);
+    const camera = cloudflareSessionRegistry.getCamera(auth.session.participantId);
+    if (!camera || !session || camera.cloudflareSessionId !== session.cloudflareSessionId || camera.mid !== request.body?.mid) {
+      return reply.status(409).send({ error: 'Camera publication changed.', code: 'CAMERA_PUBLICATION_CHANGED' });
+    }
+    if (camera.ready === false) {
+      camera.ready = true;
+      notifyCameraTrackChanged(auth.session.roomId, auth.session.participantId, true);
+    }
+    return reply.send({ success: true });
   });
 
   app.post('/api/realtime/unpublish-camera', async (request, reply) => {
@@ -348,7 +357,8 @@ export function registerRealtimeRoutes(app: FastifyInstance, client: CloudflareR
     if (!viewerSession) return reply.status(409).send({ error: 'Sessão de mídia ausente.', code: 'MEDIA_SESSION_REQUIRED' });
     const targetMember = auth.room.members.get(targetParticipantId);
     const targetStream = cloudflareSessionRegistry.getStream(targetParticipantId);
-    const targetCamera = cloudflareSessionRegistry.getCamera(targetParticipantId);
+    const candidateCamera = cloudflareSessionRegistry.getCamera(targetParticipantId);
+    const targetCamera = candidateCamera?.ready === false ? undefined : candidateCamera;
     const cameraOnly = request.body?.cameraOnly === true;
     const targetStreaming = Boolean(targetStream && auth.room.activeStreamers.has(targetParticipantId));
     const sameRoom = cameraOnly
@@ -437,6 +447,118 @@ export function registerRealtimeRoutes(app: FastifyInstance, client: CloudflareR
       return sendCloudflareError(reply, error);
     } finally {
       cloudflareSessionRegistry.endPendingSubscription(auth.session.participantId);
+    }
+  });
+
+  app.post<{ Body: { targetParticipantId?: string; cameraOnly?: boolean; phase?: string } }>('/api/realtime/subscription-mode', async (request, reply) => {
+    const auth = await authenticate(request, reply);
+    if (!auth) return;
+    const { targetParticipantId, cameraOnly, phase } = request.body || {};
+    if (typeof cameraOnly !== 'boolean' || (phase !== 'close' && phase !== 'subscribe')) {
+      return reply.status(400).send({ error: 'Modo de recepção inválido.', code: 'INVALID_SUBSCRIPTION_MODE' });
+    }
+    const mediaSession = ownedSession(auth.session.participantId, auth.session.roomId);
+    const subscription = cloudflareSessionRegistry.getSubscription(auth.session.participantId);
+    if (!mediaSession || !subscription || subscription.targetParticipantId !== targetParticipantId || subscription.roomId !== auth.session.roomId) {
+      return reply.status(409).send({ error: 'A transmissão selecionada mudou.', code: 'SUBSCRIPTION_CHANGED' });
+    }
+    try {
+      const result = await runSessionOperation(mediaSession.cloudflareSessionId, async (): Promise<CloudflareTracksResponse> => {
+        const stream = cloudflareSessionRegistry.getStream(subscription.targetParticipantId);
+        const candidateCamera = cloudflareSessionRegistry.getCamera(subscription.targetParticipantId);
+        const camera = candidateCamera?.ready === false ? undefined : candidateCamera;
+        if (!auth.room.members.has(subscription.targetParticipantId)
+          || (cameraOnly && (!camera || camera.roomId !== auth.session.roomId))
+          || (!cameraOnly && (!stream || stream.roomId !== auth.session.roomId || !auth.room.activeStreamers.has(subscription.targetParticipantId)))) {
+          throw new CloudflareRealtimeError('A mídia deste participante não está disponível.', 409, 'TARGET_STREAM_RECOVERING');
+        }
+        const desired = [
+          ...(!cameraOnly ? [{ source: 'screen' as const, sessionId: stream!.cloudflareSessionId, trackName: stream!.videoTrackId, kind: 'video' as const },
+            ...(stream!.audioTrackId ? [{ source: 'audio' as const, sessionId: stream!.cloudflareSessionId, trackName: stream!.audioTrackId, kind: 'audio' as const }] : [])] : []),
+          ...(camera?.roomId === auth.session.roomId ? [{ source: 'camera' as const, sessionId: camera.cloudflareSessionId, trackName: camera.trackId, kind: 'video' as const }] : []),
+        ];
+        if (phase === 'close') {
+          const desiredSources = new Set<string>(desired.map((track) => track.source));
+          const removedMids = subscription.remoteMids.filter((mid) => !desiredSources.has(subscription.remoteTrackSources[mid]));
+          const closed = removedMids.length ? await client.closeTracks(mediaSession.cloudflareSessionId, removedMids) : {};
+          subscription.remoteMids = subscription.remoteMids.filter((mid) => !removedMids.includes(mid));
+          removedMids.forEach((mid) => { delete subscription.remoteTrackSources[mid]; });
+          return closed;
+        }
+        const existingSources = new Set(Object.values(subscription.remoteTrackSources));
+        const missing = desired.filter((track) => !existingSources.has(track.source));
+        let added: CloudflareTracksResponse = {};
+        if (missing.length) {
+          added = await client.addTracks(mediaSession.cloudflareSessionId, {
+            tracks: missing.map(({ source: _source, ...track }) => ({ location: 'remote', ...track })),
+          });
+          const mids = (added.tracks || []).flatMap((track) => track.mid ? [track.mid] : []);
+          const failed = added.tracks?.find((track) => track.errorCode);
+          if (failed || !added.sessionDescription || mids.length !== missing.length) {
+            if (mids.length) await client.closeTracks(mediaSession.cloudflareSessionId, mids).catch(() => undefined);
+            throw new CloudflareRealtimeError('Não foi possível atualizar a recepção.', 502, failed?.errorCode || 'SUBSCRIPTION_UPDATE_FAILED');
+          }
+          mids.forEach((mid, index) => { subscription.remoteTrackSources[mid] = missing[index].source; });
+          subscription.remoteMids.push(...mids);
+        }
+        subscription.cameraOnly = cameraOnly;
+        cloudflareSessionRegistry.setSubscription(subscription);
+        return added;
+      });
+      return reply.send({ sessionDescription: result.sessionDescription, remoteMids: subscription.remoteMids, remoteTrackSources: subscription.remoteTrackSources });
+    } catch (error) {
+      return sendCloudflareError(reply, error);
+    }
+  });
+
+  // Refresh one video source without closing the other video or audio mids.
+  // Each phase is answered by /renegotiate before the next phase begins.
+  app.post<{ Body: { source?: unknown; phase?: unknown; targetParticipantId?: unknown } }>('/api/realtime/refresh-video', async (request, reply) => {
+    const auth = await authenticate(request, reply);
+    if (!auth) return;
+    const { source, phase, targetParticipantId } = request.body || {};
+    if ((source !== 'camera' && source !== 'screen') || (phase !== 'close' && phase !== 'subscribe')) {
+      return reply.status(400).send({ error: 'Operação de vídeo inválida.', code: 'INVALID_VIDEO_REFRESH' });
+    }
+    const mediaSession = ownedSession(auth.session.participantId, auth.session.roomId);
+    const subscription = cloudflareSessionRegistry.getSubscription(auth.session.participantId);
+    if (!mediaSession || !subscription || subscription.targetParticipantId !== targetParticipantId) {
+      return reply.status(409).send({ error: 'A transmissão selecionada mudou.', code: 'SUBSCRIPTION_CHANGED' });
+    }
+    const target = source === 'camera'
+      ? cloudflareSessionRegistry.getCamera(subscription.targetParticipantId)
+      : cloudflareSessionRegistry.getStream(subscription.targetParticipantId);
+    if (!target || target.roomId !== auth.session.roomId || !auth.room.members.has(subscription.targetParticipantId)
+      || (source === 'screen' && (subscription.cameraOnly || !auth.room.activeStreamers.has(subscription.targetParticipantId)))) {
+      return reply.status(409).send({ error: 'Este vídeo não está mais disponível.', code: 'VIDEO_NOT_PUBLISHED' });
+    }
+    try {
+      const result = await runSessionOperation(mediaSession.cloudflareSessionId, async () => {
+        const mids = subscription.remoteMids.filter((mid) => subscription.remoteTrackSources[mid] === source);
+        if (phase === 'close') {
+          const closed = mids.length ? await client.closeTracks(mediaSession.cloudflareSessionId, mids) : {};
+          subscription.remoteMids = subscription.remoteMids.filter((mid) => !mids.includes(mid));
+          mids.forEach((mid) => { delete subscription.remoteTrackSources[mid]; });
+          return closed;
+        }
+        if (mids.length) throw new CloudflareRealtimeError('Encerre o vídeo anterior antes de reconectar.', 409, 'VIDEO_ALREADY_SUBSCRIBED');
+        const added = await client.addTracks(mediaSession.cloudflareSessionId, { tracks: [{
+          location: 'remote', sessionId: target.cloudflareSessionId,
+          trackName: 'trackId' in target ? target.trackId : target.videoTrackId, kind: 'video',
+        }] });
+        const createdMids = (added.tracks || []).flatMap((track) => track.mid ? [track.mid] : []);
+        const failed = added.tracks?.find((track) => track.errorCode);
+        if (failed || !added.sessionDescription || createdMids.length !== 1) {
+          if (createdMids.length) await client.closeTracks(mediaSession.cloudflareSessionId, createdMids).catch(() => undefined);
+          throw new CloudflareRealtimeError('Não foi possível reconectar o vídeo.', 502, failed?.errorCode || 'VIDEO_REFRESH_FAILED');
+        }
+        subscription.remoteMids.push(...createdMids);
+        createdMids.forEach((mid) => { subscription.remoteTrackSources[mid] = source; });
+        return added;
+      });
+      return reply.send({ sessionDescription: result.sessionDescription, remoteMids: subscription.remoteMids, remoteTrackSources: subscription.remoteTrackSources });
+    } catch (error) {
+      return sendCloudflareError(reply, error);
     }
   });
 

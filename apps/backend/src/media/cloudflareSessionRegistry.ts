@@ -16,6 +16,7 @@ export interface ActiveCloudflareStream {
 }
 
 export interface ActiveCloudflareCamera {
+  ready?: boolean;
   participantId: string;
   roomId: string;
   cloudflareSessionId: string;
@@ -107,7 +108,7 @@ class CloudflareSessionRegistry {
 
   getCameraParticipantIds(roomId: string): string[] {
     return Array.from(this.cameras.values())
-      .filter((camera) => camera.roomId === roomId)
+      .filter((camera) => camera.roomId === roomId && camera.ready !== false)
       .map((camera) => camera.participantId);
   }
 
